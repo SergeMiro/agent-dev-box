@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SergeMiro/agent-dev-box"
+rust-version = "1.80"
+
+[workspace.dependencies]
+adbox-core = { path = "crates/adbox-core" }
+adbox-store = { path = "crates/adbox-store" }
+adbox-policy = { path = "crates/adbox-policy" }
+adbox-runner = { path = "crates/adbox-runner" }
+adbox-modules = { path = "crates/adbox-modules" }
+adbox-engine = { path = "crates/adbox-engine" }
+adbox-mcp = { path = "crates/adbox-mcp" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+regex = "1"
+jiff = "0.2"
+clap = { version = "4", features = ["string"] }
+ureq = { version = "2", features = ["json"] }
+ed25519-dalek = "3"
+getrandom = "0.2"
+tempfile = "3"

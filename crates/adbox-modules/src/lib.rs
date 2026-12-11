@@ -1,0 +1,29 @@
+//! Built-in modules. Each implements the four verbs of `adbox_core::Module`.
+
+pub mod install;
+pub mod pkgcheck;
+pub mod project;
+pub mod sarif;
+pub mod secrets;
+pub mod supply_chain;
+pub mod verification;
+
+use adbox_core::Module;
+
+/// All built-in modules, in a fixed order.
+pub fn builtin() -> Vec<Box<dyn Module>> {
+    vec![Box::new(supply_chain::SupplyChain), Box::new(secrets::Secrets), Box::new(verification::Verification)]
+}
+
+/// Path relative to root, with forward slashes.
+pub(crate) fn rel(root: &std::path::Path, p: &str) -> String {
+    let path = std::path::Path::new(p);
+    let r = path.strip_prefix(root).unwrap_or(path);
+    let s = r.display().to_string();
+    let s = s.trim_start_matches("./").to_string();
+    if s.is_empty() {
+        ".".into()
+    } else {
+        s
+    }
+}

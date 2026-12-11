@@ -1,0 +1,106 @@
+//! The single gate. Exit 0 clean, 1 open findings, 2 run error, 3 human needed.
+
+use crate::approvals;
+use crate::engine::Engine;
+use adbox_core::{exit, today, Finding};
+use adbox_policy::Decision;
+use anyhow::Result;
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Debug, Serialize, Clone)]
+pub struct GateItem {
+    pub id: String,
+    pub module: String,
+    pub rule: String,
+    pub severity: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiver: Option<String>,
+    /// Fix attempts used up: the finding now waits for a human.
+    pub exhausted: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GateReport {
+    pub verdict: &'static str,
+    pub exit_code: i32,
+    pub blocking: Vec<GateItem>,
+    pub ask: Vec<GateItem>,
+    /// Shadow mode: what enforce would block.
+    pub would_block: Vec<GateItem>,
+    pub waived: Vec<GateItem>,
+    pub ignored: usize,
+    pub pending_approvals: Vec<Value>,
+    pub protected: approvals::ProtectedStatus,
+    pub notes: Vec<String>,
+}
+
+pub fn item(e: &Engine, f: &Finding, waiver: Option<String>) -> GateItem {
+    let attempts = e.store.counter("attempts", &f.id).unwrap_or(0);
+    GateItem {
+        id: f.id.clone(),
+        module: f.module.clone(),
+        rule: f.rule.clone(),
+        severity: f.severity.as_str().into(),
+        title: f.title.clone(),
+        waiver,
+        exhausted: attempts >= e.policy.budget.max_fix_attempts,
+    }
+}
+
+pub fn gate(e: &Engine) -> Result<GateReport> {
+    let protected = approvals::protected_status(&e.dir)?;
+    let today = today();
+    let mut r = GateReport {
+        verdict: "pass",
+        exit_code: exit::CLEAN,
+        blocking: vec![],
+        ask: vec![],
+        would_block: vec![],
+        waived: vec![],
+        ignored: 0,
+        pending_approvals: vec![],
+        notes: vec![],
+        protected,
+    };
+    if !r.protected.approved {
+        r.notes.push(format!(
+            "protected .adbox files are not approved ({}): waivers are ignored and the gate cannot pass until a human runs `adbox approve --protected`",
+            r.protected.reason.clone().unwrap_or_default()
+        ));
+    }
+    for f in e.store.findings()?.iter().filter(|f| f.is_open()) {
+        let decision = e.policy.decide(f);
+        if decision == Decision::Ignore {
+            r.ignored += 1;
+            continue;
+        }
+        if r.protected.approved {
+            if let Some(w) = e.waivers.active_for(f, &today) {
+                r.waived.push(item(e, f, Some(format!("{} (until {})", w.reason, w.expires))));
+                continue;
+            }
+        }
+        match decision {
+            Decision::Block => r.blocking.push(item(e, f, None)),
+            Decision::Ask => r.ask.push(item(e, f, None)),
+            Decision::Shadow => r.would_block.push(item(e, f, None)),
+            Decision::Ignore => {}
+        }
+    }
+    r.pending_approvals = approvals::pending(e)?.into_iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
+
+    let all_exhausted = !r.blocking.is_empty() && r.blocking.iter().all(|i| i.exhausted);
+    if !r.blocking.is_empty() && !all_exhausted {
+        r.verdict = "fail";
+        r.exit_code = exit::FINDINGS;
+    } else if all_exhausted || !r.ask.is_empty() || !r.pending_approvals.is_empty() || !r.protected.approved {
+        r.verdict = "human";
+        r.exit_code = exit::HUMAN;
+        if all_exhausted {
+            r.notes.push("every blocking finding used up its fix attempts: a human has to look".into());
+        }
+    }
+    Ok(r)
+}

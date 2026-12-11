@@ -1,0 +1,32 @@
+# Agent Dev Box policy. Protected file: changes need `adbox approve --protected`.
+# Modes: off | shadow (report what would block) | enforce (block) | ask (a human decides).
+# Keys: "<module>" or "<module>/<rule>"; the most specific wins. New rules start in shadow.
+
+[defaults]
+mode = "shadow"
+min_severity = "high"
+
+[rules.supply-chain]
+mode = "enforce"
+min_severity = "medium"
+
+[rules.verification]
+mode = "enforce"
+min_severity = "high"
+
+[rules.secrets]
+mode = "shadow"        # switch to enforce once the shadow findings look right
+min_severity = "high"
+
+# Who may do what. Anything not listed: risk class decides (high = human).
+[actions]
+"pr.create" = "agent"
+"merge.preprod" = "human"
+"merge.production" = "human"
+"migration" = "human"
+"policy.change" = "human"
+"secret.rotate" = "human"
+
+[budget]
+max_fix_attempts = 3
+max_stop_blocks = 5

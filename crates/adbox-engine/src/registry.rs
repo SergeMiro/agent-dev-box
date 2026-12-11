@@ -1,0 +1,731 @@
+//! One command registry. Every command is declared once (name, arguments, risk, who may call it);
+//! the CLI subcommands and the MCP tools are generated from this list, so no interface can offer
+//! something the others do not.
+
+use crate::engine::{agent_env, Engine};
+use crate::{approvals, fixloop, gate, init};
+use adbox_core::{exit, Finding, RiskClass, Severity};
+use adbox_policy::Decision;
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Str,
+    Bool,
+    Int,
+    /// Free JSON object.
+    Json,
+    /// Repeated string.
+    List,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArgSpec {
+    pub name: &'static str,
+    pub kind: Kind,
+    pub required: bool,
+    pub help: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    Cli,
+    Mcp,
+    Run,
+}
+
+pub struct Call<'a> {
+    pub root: &'a Path,
+    pub args: &'a Map<String, Value>,
+    pub via: Via,
+}
+
+#[derive(Debug)]
+pub struct Outcome {
+    pub json: Value,
+    pub exit: i32,
+}
+
+impl Outcome {
+    fn ok(json: Value) -> Self {
+        Self { json, exit: exit::CLEAN }
+    }
+    fn with(json: Value, exit: i32) -> Self {
+        Self { json, exit }
+    }
+}
+
+pub type Handler = fn(&Call) -> Result<Outcome>;
+
+#[derive(Clone)]
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub risk: RiskClass,
+    /// Agents may call it (CLI inside an agent, `run`, MCP).
+    pub agent: bool,
+    /// Part of the small MCP surface (seven tools).
+    pub mcp: bool,
+    pub args: Vec<ArgSpec>,
+    pub handler: Handler,
+}
+
+const fn a(name: &'static str, kind: Kind, required: bool, help: &'static str) -> ArgSpec {
+    ArgSpec { name, kind, required, help }
+}
+
+pub fn commands() -> Vec<CommandSpec> {
+    use Kind::*;
+    use RiskClass::*;
+    let c =
+        |name, summary, risk, agent, mcp, args, handler| CommandSpec { name, summary, risk, agent, mcp, args, handler };
+    vec![
+        c(
+            "init",
+            "Connect this repository: create .adbox/ (no project code is changed)",
+            Low,
+            true,
+            false,
+            vec![a("force", Bool, false, "overwrite existing .adbox files")],
+            h_init,
+        ),
+        c(
+            "agent_install",
+            "Install hooks and the MCP server for a coding agent",
+            Low,
+            true,
+            false,
+            vec![
+                a("agent", Str, false, "agent to configure (claude)"),
+                a("bin", Str, false, "adbox binary path used in hooks"),
+            ],
+            h_agent_install,
+        ),
+        c(
+            "status",
+            "Findings by state and severity, gate verdict, approvals, project model",
+            Low,
+            true,
+            true,
+            vec![],
+            h_status,
+        ),
+        c("next", "The most important open finding and how to fix it", Low, true, true, vec![], h_next),
+        c(
+            "explain",
+            "Everything about one finding: evidence, fix plan, prevention, policy decision",
+            Low,
+            true,
+            true,
+            vec![a("id", Str, true, "finding id")],
+            h_explain,
+        ),
+        c(
+            "findings",
+            "List findings (open by default)",
+            Low,
+            true,
+            false,
+            vec![a("module", Str, false, "only this module"), a("all", Bool, false, "include fixed findings")],
+            h_findings,
+        ),
+        c(
+            "scan",
+            "Run module detectors and record findings (does not close anything)",
+            Low,
+            true,
+            false,
+            vec![a("module", Str, false, "only this module")],
+            h_scan,
+        ),
+        c(
+            "verify",
+            "Re-run the check behind a finding; only this closes findings",
+            Low,
+            true,
+            true,
+            vec![a("id", Str, false, "finding id"), a("all", Bool, false, "re-verify every open finding")],
+            h_verify,
+        ),
+        c("gate", "Verdict: 0 clean, 1 open findings, 2 error, 3 human needed", Low, true, true, vec![], h_gate),
+        c(
+            "fix",
+            "Fix loop: branch, change, boundaries, tests, test integrity, verify, commit (PR)",
+            Medium,
+            true,
+            false,
+            vec![
+                a("id", Str, true, "finding id"),
+                a("agent", Bool, false, "use the configured agent even if a deterministic plan exists"),
+                a("pr", Bool, false, "push and open a PR with gh"),
+                a("dry_run", Bool, false, "only print the plan"),
+            ],
+            h_fix,
+        ),
+        c(
+            "prevent",
+            "Propose a rule, test or hook so a finding does not come back",
+            Low,
+            true,
+            false,
+            vec![a("id", Str, true, "finding id")],
+            h_prevent,
+        ),
+        c(
+            "request_approval",
+            "Ask a human to approve an action (merge, migration, waiver...)",
+            Low,
+            true,
+            true,
+            vec![
+                a("action", Str, true, "e.g. merge.production, waiver, policy.change"),
+                a("target", Str, true, "what it applies to"),
+                a("reason", Str, true, "why"),
+            ],
+            h_request,
+        ),
+        c(
+            "approve",
+            "Human-only: sign protected .adbox files or an approval request",
+            High,
+            false,
+            false,
+            vec![
+                a("protected", Bool, false, "sign the current protected files"),
+                a("request", Str, false, "request id"),
+            ],
+            h_approve,
+        ),
+        c(
+            "deny",
+            "Human-only: deny an approval request",
+            High,
+            false,
+            false,
+            vec![a("request", Str, true, "request id")],
+            h_deny,
+        ),
+        c(
+            "approvals_check",
+            "CI: protected files match their signed hashes",
+            Low,
+            true,
+            false,
+            vec![],
+            h_approvals_check,
+        ),
+        c(
+            "import_sarif",
+            "Import SARIF from any scanner; findings absent from a newer import are closed",
+            Low,
+            true,
+            false,
+            vec![a("file", Str, true, "SARIF file"), a("module", Str, false, "module name (default import/<tool>)")],
+            h_import,
+        ),
+        c(
+            "check_package",
+            "Check a package before install: exists, age, known malware",
+            Low,
+            true,
+            false,
+            vec![a("ecosystem", Str, true, "npm | PyPI | crates.io"), a("name", Str, true, "package name")],
+            h_check_package,
+        ),
+        c(
+            "audit",
+            "Show or verify the hash-chained journal",
+            Low,
+            true,
+            false,
+            vec![a("verify", Bool, false, "verify the chain"), a("tail", Int, false, "last N entries (default 20)")],
+            h_audit,
+        ),
+        c(
+            "tools_pin",
+            "Human-only: pin external tools by SHA-256 in .adbox/tools.lock",
+            High,
+            false,
+            false,
+            vec![a("tool", List, false, "tool name (repeatable); default: known engines")],
+            h_tools_pin,
+        ),
+        c("modules", "Module manifests: capabilities, permissions, rules", Low, true, false, vec![], h_modules),
+        c(
+            "run",
+            "Run any agent-allowed command by name (keeps the MCP surface small)",
+            Low,
+            true,
+            true,
+            vec![
+                a("command", Str, true, "command name, e.g. scan, fix, prevent, check_package"),
+                a("args", Json, false, "arguments object"),
+            ],
+            h_run,
+        ),
+    ]
+}
+
+pub fn find(name: &str) -> Option<CommandSpec> {
+    let n = name.replace('-', "_");
+    commands().into_iter().find(|c| c.name == n)
+}
+
+/// JSON Schema of a command's arguments (used for MCP tools).
+pub fn input_schema(c: &CommandSpec) -> Value {
+    let mut props = Map::new();
+    let mut required = vec![];
+    for a in &c.args {
+        let t = match a.kind {
+            Kind::Str => json!({"type": "string", "description": a.help}),
+            Kind::Bool => json!({"type": "boolean", "description": a.help}),
+            Kind::Int => json!({"type": "integer", "description": a.help}),
+            Kind::Json => json!({"type": "object", "description": a.help}),
+            Kind::List => json!({"type": "array", "items": {"type": "string"}, "description": a.help}),
+        };
+        props.insert(a.name.into(), t);
+        if a.required {
+            required.push(a.name);
+        }
+    }
+    json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
+}
+
+/// Run a command. Errors become `{ok: false, error}` with exit 2.
+pub fn dispatch(name: &str, root: &Path, args: &Map<String, Value>, via: Via) -> Outcome {
+    let res = (|| -> Result<Outcome> {
+        let spec = find(name).with_context(|| format!("unknown command {name}"))?;
+        if !spec.agent && (via != Via::Cli || agent_env().is_some()) {
+            let msg = format!("{} is human-only", spec.name.replace('_', "-"));
+            if let Some(e) = Engine::find_root(root).and_then(|r| Engine::open(&r).ok()) {
+                e.audit(
+                    "approval.refused",
+                    json!({"command": spec.name, "via": format!("{via:?}"), "agent_env": agent_env()}),
+                );
+            }
+            bail!(msg);
+        }
+        for a in &spec.args {
+            if a.required && !args.contains_key(a.name) {
+                bail!("missing argument --{}", a.name.replace('_', "-"));
+            }
+        }
+        for k in args.keys() {
+            if !spec.args.iter().any(|a| a.name == k) {
+                bail!("unknown argument {k}");
+            }
+        }
+        (spec.handler)(&Call { root, args, via })
+    })();
+    res.unwrap_or_else(|e| Outcome::with(json!({"ok": false, "error": format!("{e:#}")}), exit::ERROR))
+}
+
+// ---------- helpers ----------
+
+fn engine(c: &Call) -> Result<Engine> {
+    let root = Engine::find_root(c.root)
+        .with_context(|| format!("no .adbox/ in {} or its parents: run `adbox init`", c.root.display()))?;
+    Engine::open(&root)
+}
+
+fn s<'a>(c: &'a Call, k: &str) -> Option<&'a str> {
+    c.args.get(k).and_then(|v| v.as_str())
+}
+
+fn b(c: &Call, k: &str) -> bool {
+    c.args.get(k).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn finding(e: &Engine, id: &str) -> Result<Finding> {
+    e.store.get(id)?.with_context(|| format!("no finding {id}"))
+}
+
+fn decision_str(d: Decision) -> &'static str {
+    match d {
+        Decision::Ignore => "ignore",
+        Decision::Shadow => "shadow",
+        Decision::Block => "block",
+        Decision::Ask => "ask",
+    }
+}
+
+// ---------- handlers ----------
+
+fn h_init(c: &Call) -> Result<Outcome> {
+    Ok(Outcome::ok(init::init(c.root, b(c, "force"))?))
+}
+
+fn h_agent_install(c: &Call) -> Result<Outcome> {
+    let root = Engine::find_root(c.root).unwrap_or_else(|| c.root.to_path_buf());
+    let bin = match s(c, "bin") {
+        Some(b) => b.to_string(),
+        None => std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "adbox".into()),
+    };
+    Ok(Outcome::ok(init::agent_install(&root, s(c, "agent").unwrap_or("claude"), &bin)?))
+}
+
+fn h_status(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let all = e.store.findings()?;
+    let mut by_sev: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut by_module: BTreeMap<String, usize> = BTreeMap::new();
+    let mut open = 0;
+    for f in all.iter().filter(|f| f.is_open()) {
+        open += 1;
+        *by_sev.entry(f.severity.as_str()).or_default() += 1;
+        *by_module.entry(f.module.clone()).or_default() += 1;
+    }
+    let g = gate::gate(&e)?;
+    Ok(Outcome::ok(json!({
+        "root": e.root.display().to_string(),
+        "findings": {"open": open, "fixed": all.len() - open, "by_severity": by_sev, "by_module": by_module},
+        "gate": {"verdict": g.verdict, "exit_code": g.exit_code, "blocking": g.blocking.len(), "would_block": g.would_block.len(),
+                  "ask": g.ask.len(), "waived": g.waived.len()},
+        "protected_approved": g.protected.approved,
+        "pending_approvals": g.pending_approvals.len(),
+        "project": e.project,
+        "modules": e.config.modules.enabled,
+    })))
+}
+
+fn h_next(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let today = adbox_core::today();
+    let mut cands: Vec<(u8, Severity, Finding)> = e
+        .store
+        .findings()?
+        .into_iter()
+        .filter(|f| f.is_open() && e.waivers.active_for(f, &today).is_none())
+        .filter_map(|f| {
+            let rank = match e.policy.decide(&f) {
+                Decision::Block => 0,
+                Decision::Ask => 1,
+                Decision::Shadow => 2,
+                Decision::Ignore => return None,
+            };
+            Some((rank, f.severity, f))
+        })
+        .collect();
+    cands.sort_by(|x, y| x.0.cmp(&y.0).then(y.1.cmp(&x.1)));
+    let Some((_, _, f)) = cands.into_iter().next() else {
+        return Ok(Outcome::ok(
+            json!({"next": null, "message": "no open findings that policy reports; run `adbox gate`"}),
+        ));
+    };
+    let plan = e.module(&f.module).and_then(|m| m.plan_fix(&e.ctx(&f.module), &f).ok());
+    Ok(Outcome::ok(json!({
+        "next": f,
+        "decision": decision_str(e.policy.decide(&f)),
+        "plan": plan,
+        "commands": [format!("adbox fix --id {}", f.id), format!("adbox explain --id {}", f.id), f.verify],
+    })))
+}
+
+fn h_explain(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let f = finding(&e, s(c, "id").unwrap())?;
+    let (plan, prevention) = match e.module(&f.module) {
+        Some(m) => {
+            let ctx = e.ctx(&f.module);
+            (m.plan_fix(&ctx, &f).ok(), m.prevent(&ctx, &f).ok())
+        }
+        None => (None, None),
+    };
+    let waiver = e.waivers.active_for(&f, &adbox_core::today()).cloned();
+    let (mode, min) = e.policy.rule_cfg(&f.module, &f.rule);
+    Ok(Outcome::ok(json!({
+        "finding": f, "decision": decision_str(e.policy.decide(&f)),
+        "policy": {"mode": mode, "min_severity": min}, "waiver": waiver,
+        "attempts": e.store.counter("attempts", &f.id)?, "plan": plan, "prevention": prevention,
+    })))
+}
+
+fn h_findings(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let list: Vec<Value> = e
+        .store
+        .findings()?
+        .into_iter()
+        .filter(|f| b(c, "all") || f.is_open())
+        .filter(|f| s(c, "module").is_none_or(|m| f.module == m))
+        .map(|f| {
+            let d = decision_str(e.policy.decide(&f));
+            let mut v = serde_json::to_value(&f).unwrap_or_default();
+            v["decision"] = json!(d);
+            v
+        })
+        .collect();
+    Ok(Outcome::ok(json!({"count": list.len(), "findings": list})))
+}
+
+fn h_scan(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let only = s(c, "module");
+    let mut report = Map::new();
+    let mut errors = 0;
+    for m in e.enabled() {
+        let id = m.manifest().id;
+        if only.is_some_and(|o| o != id) {
+            continue;
+        }
+        match m.detect(&e.ctx(&id)) {
+            Ok(found) => {
+                let n = found.len();
+                let rep = e.store.merge_scan(&id, found)?;
+                e.audit("scan", json!({"module": id, "found": n, "new": rep.new.len()}));
+                report.insert(id, json!({"found": n, "merge": rep}));
+            }
+            Err(err) => {
+                errors += 1;
+                e.audit("scan.error", json!({"module": id, "error": err.to_string()}));
+                report.insert(id, json!({"error": format!("{err:#}")}));
+            }
+        }
+    }
+    if let Some(o) = only {
+        if !report.contains_key(o) {
+            bail!("module {o} is not enabled");
+        }
+    }
+    let code = if errors > 0 { exit::ERROR } else { exit::CLEAN };
+    Ok(Outcome::with(json!({"scan": report, "next": "adbox gate"}), code))
+}
+
+fn h_verify(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let ids: Vec<String> = match (s(c, "id"), b(c, "all")) {
+        (Some(id), _) => vec![id.to_string()],
+        (None, true) => e.store.findings()?.into_iter().filter(|f| f.is_open()).map(|f| f.id).collect(),
+        (None, false) => bail!("give --id <finding> or --all"),
+    };
+    // one detect per module, reused for all its findings
+    let mut cache: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut results = vec![];
+    let mut still = 0;
+    for id in ids {
+        let f = finding(&e, &id)?;
+        let Some(m) = e.module(&f.module) else {
+            results.push(
+                json!({"id": id, "error": format!("{} findings are verified by re-importing their SARIF", f.module)}),
+            );
+            still += 1;
+            continue;
+        };
+        let present = if let Some(ids) = cache.get(&f.module) {
+            ids.contains(&f.id)
+        } else {
+            let found = m.detect(&e.ctx(&f.module))?;
+            let ids: Vec<String> = found.iter().map(|x| x.id.clone()).collect();
+            let p = ids.contains(&f.id);
+            cache.insert(f.module.clone(), ids);
+            p
+        };
+        let ev = adbox_core::Evidence::new(
+            "verify",
+            format!("{} re-ran its check: {}", f.module, if present { "still present" } else { "gone" }),
+        );
+        let after = e.store.record_verify(&id, present, ev)?;
+        e.audit("verify", json!({"id": id, "still_present": present}));
+        if present {
+            still += 1;
+        }
+        results.push(json!({"id": id, "status": after.status, "still_present": present}));
+    }
+    Ok(Outcome::with(json!({"verified": results}), if still > 0 { exit::FINDINGS } else { exit::CLEAN }))
+}
+
+fn h_gate(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let g = gate::gate(&e)?;
+    e.audit("gate", json!({"verdict": g.verdict, "exit": g.exit_code, "blocking": g.blocking.len()}));
+    let code = g.exit_code;
+    Ok(Outcome::with(serde_json::to_value(g)?, code))
+}
+
+fn h_fix(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let o = fixloop::FixOpts { agent: b(c, "agent"), pr: b(c, "pr"), dry_run: b(c, "dry_run") };
+    let (json, code) = fixloop::fix(&e, s(c, "id").unwrap(), &o)?;
+    Ok(Outcome::with(json, code))
+}
+
+fn h_prevent(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let f = finding(&e, s(c, "id").unwrap())?;
+    let m = e.module(&f.module).with_context(|| format!("module {} not available", f.module))?;
+    Ok(Outcome::ok(json!({"finding": f.id, "prevention": m.prevent(&e.ctx(&f.module), &f)?})))
+}
+
+fn h_request(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let r = approvals::request(&e, s(c, "action").unwrap(), s(c, "target").unwrap(), s(c, "reason").unwrap(), None)?;
+    let code = if r.status == "pending" { exit::HUMAN } else { exit::CLEAN };
+    Ok(Outcome::with(
+        json!({"request": r, "note": if code == exit::HUMAN {
+            "waiting for a human: `adbox approve --request <id>` in their terminal"
+        } else {
+            "policy lets the agent do this action; recorded"
+        }}),
+        code,
+    ))
+}
+
+fn h_approve(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    if b(c, "protected") {
+        let r = approvals::approve_protected(&e)?;
+        e.audit("approval.protected", r.clone());
+        return Ok(Outcome::ok(r));
+    }
+    let id = s(c, "request").context("give --protected or --request <id>")?;
+    Ok(Outcome::ok(approvals::decide(&e, id, true)?))
+}
+
+fn h_deny(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    Ok(Outcome::ok(approvals::decide(&e, s(c, "request").unwrap(), false)?))
+}
+
+fn h_approvals_check(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let r = approvals::check(&e.dir)?;
+    let ok = r["ok"].as_bool().unwrap_or(false);
+    Ok(Outcome::with(r, if ok { exit::CLEAN } else { exit::FINDINGS }))
+}
+
+fn h_import(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let file = PathBuf::from(s(c, "file").unwrap());
+    let file = if file.is_absolute() { file } else { c.root.join(file) };
+    let sarif: Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?)?;
+    let mut out = vec![];
+    for (module, found) in adbox_modules::sarif::parse(&sarif, s(c, "module")) {
+        let n = found.len();
+        let rep = e.store.merge_scan(&module, found)?;
+        // a newer report from the same tool is a re-run of the check: what it no longer reports is closed
+        for id in &rep.not_seen {
+            e.store.record_verify(
+                id,
+                false,
+                adbox_core::Evidence::new("sarif", format!("absent from {}", file.display())),
+            )?;
+        }
+        e.audit("import_sarif", json!({"module": module, "found": n, "closed": rep.not_seen.len()}));
+        out.push(json!({"module": module, "found": n, "new": rep.new, "closed": rep.not_seen}));
+    }
+    Ok(Outcome::ok(json!({"imported": out})))
+}
+
+fn h_check_package(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let min = e.config.section("supply-chain").get("min_package_age_days").and_then(|v| v.as_i64()).unwrap_or(7);
+    let v = adbox_modules::pkgcheck::check(
+        &adbox_modules::pkgcheck::Http,
+        s(c, "ecosystem").unwrap(),
+        s(c, "name").unwrap(),
+        min,
+    )?;
+    e.audit("package.checked", serde_json::to_value(&v)?);
+    let code = if v.decision == "block" { exit::FINDINGS } else { exit::CLEAN };
+    Ok(Outcome::with(serde_json::to_value(v)?, code))
+}
+
+fn h_audit(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    if b(c, "verify") {
+        let r = e.store.verify_audit()?;
+        let code = if r.ok { exit::CLEAN } else { exit::FINDINGS };
+        return Ok(Outcome::with(serde_json::to_value(r)?, code));
+    }
+    let n = c.args.get("tail").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    Ok(Outcome::ok(json!({"entries": e.store.audit_entries(n)?})))
+}
+
+fn h_tools_pin(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    approvals::human_guard(Some(&e), "tools-pin")?;
+    let tools: Vec<String> = match c.args.get("tool").and_then(|v| v.as_array()) {
+        Some(a) if !a.is_empty() => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        _ => vec!["osv-scanner".into(), "betterleaks".into(), "gitleaks".into()],
+    };
+    let path = e.dir.join("tools.lock");
+    let mut lock = adbox_runner::ToolsLock::load(&path)?;
+    let mut pinned = Map::new();
+    for t in tools {
+        if let Ok(p) = adbox_runner::pin(&t) {
+            pinned.insert(t.clone(), json!(p.sha256));
+            lock.tools.insert(t, p);
+        }
+    }
+    lock.save(&path)?;
+    e.audit("tools.pinned", Value::Object(pinned.clone()));
+    Ok(Outcome::ok(json!({"pinned": pinned, "next": "adbox approve --protected"})))
+}
+
+fn h_modules(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let ms: Vec<Value> = e
+        .modules
+        .iter()
+        .map(|m| {
+            let man = m.manifest();
+            json!({"enabled": e.config.modules.enabled.contains(&man.id), "manifest": man})
+        })
+        .collect();
+    Ok(Outcome::ok(json!({"modules": ms})))
+}
+
+fn h_run(c: &Call) -> Result<Outcome> {
+    let name = s(c, "command").unwrap();
+    let spec = find(name).with_context(|| format!("unknown command {name}"))?;
+    if spec.name == "run" {
+        bail!("run cannot call run");
+    }
+    if !spec.agent {
+        bail!("{} is human-only", spec.name);
+    }
+    let args = match c.args.get("args") {
+        Some(Value::Object(m)) => m.clone(),
+        None | Some(Value::Null) => Map::new(),
+        Some(_) => bail!("args must be an object"),
+    };
+    Ok(dispatch(spec.name, c.root, &args, Via::Run))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_surface_is_the_seven_tools() {
+        let mut names: Vec<&str> = commands().iter().filter(|c| c.mcp).map(|c| c.name).collect();
+        names.sort();
+        assert_eq!(names, ["explain", "gate", "next", "request_approval", "run", "status", "verify"]);
+    }
+
+    #[test]
+    fn human_only_commands_are_not_reachable_through_run() {
+        let d = tempfile::tempdir().unwrap();
+        let mut args = Map::new();
+        args.insert("command".into(), json!("approve"));
+        let o = dispatch("run", d.path(), &args, Via::Mcp);
+        assert_eq!(o.exit, exit::ERROR);
+        assert!(o.json["error"].as_str().unwrap().contains("human-only"));
+        let o = dispatch("approve", d.path(), &Map::new(), Via::Mcp);
+        assert!(o.json["error"].as_str().unwrap().contains("human-only"));
+    }
+
+    #[test]
+    fn unknown_arguments_are_errors() {
+        let d = tempfile::tempdir().unwrap();
+        let mut args = Map::new();
+        args.insert("bogus".into(), json!(1));
+        let o = dispatch("gate", d.path(), &args, Via::Mcp);
+        assert_eq!(o.exit, exit::ERROR);
+        assert!(o.json["error"].as_str().unwrap().contains("unknown argument"));
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "adbox-runner"
+description = "Agent Dev Box runner: external tools pinned by SHA-256, run with a scrubbed environment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+adbox-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

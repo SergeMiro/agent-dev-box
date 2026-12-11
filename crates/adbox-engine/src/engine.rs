@@ -1,0 +1,117 @@
+use crate::config::Config;
+use adbox_core::{Ctx, Module};
+use adbox_modules::project::{self, ProjectModel};
+use adbox_policy::{Policy, Waivers};
+use adbox_runner::{Runner, ToolsLock};
+use adbox_store::Store;
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+pub const DIR: &str = ".adbox";
+
+/// Environment variables that coding agents set. Presence = the caller is an agent.
+pub const AGENT_ENV: &[&str] = &[
+    "ADBOX_AGENT",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_THREAD_ID",
+    "OPENCODE",
+    "OPENCODE_SESSION_ID",
+    "GEMINI_CLI",
+    "CURSOR_AGENT",
+];
+
+pub fn agent_env() -> Option<String> {
+    AGENT_ENV.iter().find(|k| std::env::var_os(k).is_some()).map(|k| k.to_string())
+}
+
+pub fn actor() -> String {
+    match agent_env() {
+        Some(v) => format!("agent:{v}"),
+        None => "human".into(),
+    }
+}
+
+pub struct Engine {
+    pub root: PathBuf,
+    pub dir: PathBuf,
+    pub config: Config,
+    pub policy: Policy,
+    pub waivers: Waivers,
+    pub store: Store,
+    pub runner: Runner,
+    pub modules: Vec<Box<dyn Module>>,
+    pub project: ProjectModel,
+}
+
+impl Engine {
+    /// Walk up from `start` to the directory that holds `.adbox/`.
+    pub fn find_root(start: &Path) -> Option<PathBuf> {
+        let start = std::fs::canonicalize(start).ok()?;
+        start.ancestors().find(|p| p.join(DIR).is_dir()).map(Path::to_path_buf)
+    }
+
+    pub fn open(root: &Path) -> Result<Self> {
+        let root = std::fs::canonicalize(root).with_context(|| format!("no such directory {}", root.display()))?;
+        let dir = root.join(DIR);
+        anyhow::ensure!(dir.is_dir(), "{} is not initialised: run `adbox init`", root.display());
+        let config = Config::load(&dir.join("config.toml"))?;
+        let policy = Policy::load(&dir.join("policy.toml"))?;
+        let waivers = Waivers::load(&dir.join("waivers.toml"))?;
+        let store = Store::open(&dir)?;
+        let runner = Runner::new(ToolsLock::load(&dir.join("tools.lock"))?, config.runner.require_pins);
+        let project = project::detect(&root);
+        Ok(Self { root, dir, config, policy, waivers, store, runner, modules: adbox_modules::builtin(), project })
+    }
+
+    pub fn module(&self, id: &str) -> Option<&dyn Module> {
+        self.modules.iter().find(|m| m.manifest().id == id).map(|m| m.as_ref())
+    }
+
+    pub fn enabled(&self) -> Vec<&dyn Module> {
+        self.modules
+            .iter()
+            .filter(|m| self.config.modules.enabled.contains(&m.manifest().id))
+            .map(|m| m.as_ref())
+            .collect()
+    }
+
+    pub fn test_command(&self) -> Option<Vec<String>> {
+        self.config.test.command.clone().or_else(|| self.project.test_command.clone())
+    }
+
+    /// Context for one module, with its config section and engine-provided values.
+    pub fn ctx(&self, module: &str) -> Ctx<'_> {
+        self.ctx_with(module, Value::Null)
+    }
+
+    pub fn ctx_with(&self, module: &str, extra: Value) -> Ctx<'_> {
+        let mut cfg = self.config.section(module);
+        if !cfg.is_object() {
+            cfg = json!({});
+        }
+        if module == "verification" {
+            if let Some(b) = &self.config.project.base {
+                cfg["base"] = json!(b);
+            }
+            if let Some(t) = self.test_command() {
+                cfg["test_command"] = json!(t);
+            }
+        }
+        if let Value::Object(m) = extra {
+            for (k, v) in m {
+                cfg[k] = v;
+            }
+        }
+        Ctx { root: &self.root, runner: &self.runner, config: cfg, evidence_dir: self.store.evidence_dir() }
+    }
+
+    pub fn audit(&self, event: &str, data: Value) {
+        if let Err(e) = self.store.audit(&actor(), event, data) {
+            eprintln!("adbox: audit write failed: {e}");
+        }
+    }
+}

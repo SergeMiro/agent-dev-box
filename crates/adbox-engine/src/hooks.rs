@@ -1,0 +1,156 @@
+//! Agent hooks (Claude Code format). PreToolUse guards installs and `.adbox/`; Stop runs the gate.
+
+use crate::engine::Engine;
+use crate::gate;
+use adbox_core::{exit, Module};
+use adbox_modules::{install, pkgcheck};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::sync::OnceLock;
+
+fn deny(reason: String) -> Value {
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }})
+}
+
+fn human_only_re() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    C.get_or_init(|| Regex::new(r"\badbox\s+(approve|deny|tools-pin)\b").unwrap())
+}
+
+fn write_op_re() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    C.get_or_init(|| {
+        Regex::new(
+            r"(>|\btee\b|\brm\b|\bmv\b|\bcp\b|\bsed\s+(-\w*\s+)*-i|\btruncate\b|\bchmod\b|\bln\b|\bdd\b|\binstall\b|\bgit\s+(checkout|restore|rm|mv)\b|\b(python3?|node|perl|ruby|bash|sh)\b)",
+        )
+        .unwrap()
+    })
+}
+
+fn touches_adbox(path: &str) -> bool {
+    path == ".adbox" || path.starts_with(".adbox/") || path.contains("/.adbox/") || path.ends_with("/.adbox")
+}
+
+/// Returns the hook's JSON output (Null = allow, no opinion).
+pub fn pre_tool_use(e: &Engine, input: &Value, fetch: &dyn pkgcheck::Fetch) -> Value {
+    let tool = input.get("tool_name").and_then(|t| t.as_str()).unwrap_or("");
+    let ti = input.get("tool_input").cloned().unwrap_or(Value::Null);
+    match tool {
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+            let p = ti.get("file_path").or_else(|| ti.get("notebook_path")).and_then(|p| p.as_str()).unwrap_or("");
+            if touches_adbox(p) {
+                let r = format!(
+                    "adbox: {p} is under .adbox/, which only a human changes (then `adbox approve --protected`)."
+                );
+                e.audit("hook.denied", json!({"tool": tool, "path": p, "reason": "protected"}));
+                return deny(r);
+            }
+            Value::Null
+        }
+        "Bash" => {
+            let cmd = ti.get("command").and_then(|c| c.as_str()).unwrap_or("");
+            if human_only_re().is_match(cmd) {
+                e.audit("hook.denied", json!({"tool": tool, "command": cmd, "reason": "human-only"}));
+                return deny(
+                    "adbox: approve/deny/tools-pin are human-only. Use `adbox request-approval` and wait.".into(),
+                );
+            }
+            if cmd.contains(".adbox") && write_op_re().is_match(cmd) {
+                e.audit("hook.denied", json!({"tool": tool, "command": cmd, "reason": "protected"}));
+                return deny("adbox: this command may modify .adbox/, which only a human changes.".into());
+            }
+            let targets = install::parse(cmd);
+            if targets.is_empty() {
+                return Value::Null;
+            }
+            let min_age =
+                e.config.section("supply-chain").get("min_package_age_days").and_then(|v| v.as_i64()).unwrap_or(7);
+            let mut reasons = vec![];
+            for t in &targets {
+                match pkgcheck::check(fetch, t.ecosystem, &t.name, min_age) {
+                    Ok(v) => {
+                        e.audit("package.checked", serde_json::to_value(&v).unwrap_or_default());
+                        if v.decision == "block" {
+                            reasons.extend(v.reasons);
+                        }
+                    }
+                    Err(err) => {
+                        reasons.push(format!("could not verify {} on {} ({err}); failing closed", t.name, t.ecosystem))
+                    }
+                }
+            }
+            if reasons.is_empty() {
+                return Value::Null;
+            }
+            e.audit("hook.denied", json!({"tool": tool, "command": cmd, "reason": "package", "details": reasons}));
+            deny(format!(
+                "adbox blocked the install: {}. Use an established package you can name with certainty, or ask the human.",
+                reasons.join("; ")
+            ))
+        }
+        _ => Value::Null,
+    }
+}
+
+/// Stop hook: re-run the fast checks, then the gate.
+pub fn stop(e: &Engine, _input: &Value) -> Value {
+    let vm = adbox_modules::verification::Verification;
+    match vm.detect(&e.ctx("verification")) {
+        Ok(found) => {
+            if let Ok(rep) = e.store.merge_scan("verification", found) {
+                // fast and deterministic: what this run no longer sees is closed by code, not by the agent
+                for id in rep.not_seen {
+                    let integrity =
+                        e.store.get(&id).ok().flatten().is_some_and(|f| {
+                            ["test-deleted", "test-weakened", "test-skipped"].contains(&f.rule.as_str())
+                        });
+                    if !integrity {
+                        continue;
+                    }
+                    let _ = e.store.record_verify(
+                        &id,
+                        false,
+                        adbox_core::Evidence::new("verify", "test-integrity re-run by the Stop hook: gone"),
+                    );
+                }
+            }
+        }
+        Err(err) => eprintln!("adbox: verification failed in stop hook: {err}"),
+    }
+    let g = match gate::gate(e) {
+        Ok(g) => g,
+        Err(err) => return json!({"systemMessage": format!("adbox: gate error: {err}")}),
+    };
+    let max = e.policy.budget.max_stop_blocks;
+    match g.exit_code {
+        exit::FINDINGS => {
+            let n = e.store.counter("stops", "session").unwrap_or(0) + 1;
+            if n > max {
+                let _ = e.store.set_counter("stops", "session", 0);
+                e.audit("stop.handover", json!({"blocks": n - 1}));
+                return json!({"systemMessage": format!(
+                    "adbox: gate still fails after {} returns to the agent; handing over to a human (exit 3).", n - 1)});
+            }
+            let _ = e.store.set_counter("stops", "session", n);
+            let list: Vec<String> =
+                g.blocking.iter().take(5).map(|i| format!("- {} [{}] {}", i.id, i.severity, i.title)).collect();
+            e.audit("stop.blocked", json!({"blocking": g.blocking.len(), "round": n}));
+            json!({"decision": "block", "reason": format!(
+                "adbox gate failed ({} blocking finding(s)):\n{}\nWork them: `adbox next`, fix, then `adbox verify --id <id>`; finish when `adbox gate` exits 0. ({n}/{max})",
+                g.blocking.len(), list.join("\n"))})
+        }
+        exit::HUMAN => {
+            let _ = e.store.set_counter("stops", "session", 0);
+            json!({"systemMessage": format!("adbox: a human decision is needed before this work is done: {}",
+                g.notes.join(" "))})
+        }
+        _ => {
+            let _ = e.store.set_counter("stops", "session", 0);
+            Value::Null
+        }
+    }
+}

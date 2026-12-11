@@ -1,0 +1,15 @@
+[package]
+name = "adbox-mcp"
+description = "Agent Dev Box MCP server (stdio): seven tools generated from the command registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+adbox-engine.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

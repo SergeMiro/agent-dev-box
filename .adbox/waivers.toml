@@ -1,0 +1,6 @@
+# Waivers: an exception needs a reason and an expiry date. Protected file.
+# [[waiver]]
+# id = "sc-0123456789ab"            # finding id, or "module/rule"
+# reason = "dev-only tool, not shipped"
+# expires = "2027-03-01"
+# by = "name"

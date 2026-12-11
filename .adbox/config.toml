@@ -1,0 +1,26 @@
+# Agent Dev Box configuration. Protected file.
+# Detected stacks: rust
+
+[project]
+# base = "main"            # branch changes are measured against
+
+[test]
+# detected: ["cargo", "test", "--quiet"]
+# command = ["cargo", "test", "--quiet"]
+
+[modules]
+enabled = ["supply-chain", "secrets", "verification"]
+
+[agent]
+# Headless agent for fixes without a deterministic plan. The task prompt is the last argument.
+# command = ["claude", "-p", "--permission-mode", "acceptEdits"]
+
+[runner]
+require_pins = true        # external tools must match .adbox/tools.lock
+
+[supply-chain]
+min_package_age_days = 7
+exclude = []               # directories osv-scanner skips
+
+[secrets]
+history = false            # true: also scan git history

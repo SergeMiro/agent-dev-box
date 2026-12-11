@@ -1,0 +1,20 @@
+[package]
+name = "adbox-cli"
+description = "Agent Dev Box: an independent checker, execution boundary and memory for AI coding agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "adbox"
+path = "src/main.rs"
+
+[dependencies]
+adbox-engine.workspace = true
+adbox-mcp.workspace = true
+adbox-modules.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+clap.workspace = true

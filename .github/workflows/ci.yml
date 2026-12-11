@@ -1,0 +1,67 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # External engines are pinned by SHA-256, never by tag (see the Trivy compromise of March 2026).
+  OSV_SCANNER_VERSION: v2.7.1
+  OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_TGZ_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install pinned engines
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  $HOME/.local/bin/osv-scanner" | sha256sum -c -
+          curl -fsSL -o /tmp/gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_TGZ_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tgz -C "$HOME/.local/bin" gitleaks
+          chmod +x "$HOME/.local/bin/osv-scanner" "$HOME/.local/bin/gitleaks"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked
+
+      - name: "e2e stage 0: core"
+        run: bash tests/e2e/stage0-core.sh
+      - name: "e2e stage 1: MVP acceptance criteria"
+        run: bash tests/e2e/stage1-mvp.sh
+
+      - name: adbox gate on adbox itself
+        run: |
+          set +e
+          A=./target/debug/adbox
+          $A approvals-check; approved=$?
+          $A scan;            scanned=$?
+          $A gate;            gate=$?
+          [ "$scanned" -eq 0 ] || exit "$scanned"
+          [ "$gate" -eq 1 ] && exit 1
+          if [ "$gate" -eq 3 ] || [ "$approved" -ne 0 ]; then
+            echo "::warning::adbox gate needs a human: run 'adbox approve --protected' in a terminal and commit .adbox/approvals.lock"
+            exit 0
+          fi
+          exit "$gate"
