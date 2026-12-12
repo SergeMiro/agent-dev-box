@@ -37,6 +37,15 @@ fn cli() -> Command {
             .subcommand(Command::new("stop").about("re-run fast checks and the gate before the agent may stop")),
     )
     .subcommand(Command::new("mcp").about("MCP server on stdio"))
+    .subcommand(
+        Command::new("serve").about("Web panel and HTTP API on 127.0.0.1 (prints the URL with a one-time token)").arg(
+            Arg::new("port")
+                .long("port")
+                .value_parser(clap::value_parser!(u16))
+                .default_value("7878")
+                .help("port on 127.0.0.1 (0 = any free port)"),
+        ),
+    )
 }
 
 fn args_of(m: &ArgMatches, name: &str) -> Result<Map<String, Value>, String> {
@@ -115,6 +124,13 @@ fn main() {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("adbox mcp: {e:#}");
+                2
+            }
+        },
+        Some(("serve", sub)) => match adbox_web::serve(&root, *sub.get_one::<u16>("port").unwrap_or(&7878)) {
+            Ok(()) => 0,
+            Err(e) => {
+                print(&json!({"ok": false, "error": format!("{e:#}")}));
                 2
             }
         },

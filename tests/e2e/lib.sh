@@ -120,3 +120,20 @@ summary() {
   for f in "${FAILED[@]+"${FAILED[@]}"}"; do printf '   - %s\n' "$f"; done
   [ "$FAIL" -eq 0 ]
 }
+
+# Web panel: start `adbox serve` on a free port in the background, read the URL it prints.
+serve_start() { # serve_start <project>
+  ADBOX_AGENT=1 "$BIN" serve --port 0 --root "$1" > "$WORK/serve.out" 2>"$WORK/serve.err" &
+  SERVE_PID=$!
+  for _ in $(seq 1 50); do [ -s "$WORK/serve.out" ] && break; sleep 0.1; done
+  PANEL_URL=$(jq -r .url "$WORK/serve.out"); PANEL_PORT=$(jq -r .port "$WORK/serve.out")
+  PANEL_TOKEN=${PANEL_URL##*#token=}; PANEL=http://127.0.0.1:$PANEL_PORT
+}
+serve_stop() { kill "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; true; }
+# api <command> [json-body] [extra curl args...] -> $out (body), $rc (HTTP status)
+api() {
+  local cmd=$1 body='{}'; [ $# -ge 2 ] && body=$2; shift; [ $# -gt 0 ] && shift
+  rc=$(curl -s -o "$WORK/api.body" -w '%{http_code}' -X POST "$PANEL/api/$cmd" \
+    -H "Authorization: Bearer $PANEL_TOKEN" -H 'Content-Type: application/json' --data "$body" "$@")
+  out=$(cat "$WORK/api.body")
+}

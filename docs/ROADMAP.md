@@ -24,7 +24,7 @@ criterion of the previous one holds. Each criterion has an end-to-end test.
 | Phase | Content | Exit criterion | Status |
 |---|---|---|---|
 | 0. Core | findings, policy, gate, approvals, runner, journal, CLI, MCP, SARIF import | the agent drives the gate over imported findings and cannot approve itself | **done**, `tests/e2e/stage0-core.sh` |
-| 1. MVP | Supply Chain, Fix Loop, secrets, hooks, panel | a vulnerability becomes a tested PR with one command on three stacks | **done except the web panel**, `tests/e2e/stage1-mvp.sh` |
+| 1. MVP | Supply Chain, Fix Loop, secrets, hooks, panel | a vulnerability becomes a tested PR with one command on three stacks | **done**, `tests/e2e/stage1-mvp.sh`, `tests/e2e/modules.sh` |
 | 2. Verification | full Verification, RoleGraph adapter, Task Contract | a fix without a passing check never closes a finding, whatever the agent does | next |
 | 3. Protection | sandbox, egress proxy, secret broker, SAST, ShieldTrail adapter, red team | a reproduced attack through issue text does not exfiltrate secrets | |
 | 4. Delivery | test environments, rollback, OTLP intake, incident as finding | an error in a test environment becomes a PR with the trace and the causing commit | |
@@ -42,7 +42,10 @@ criterion of the previous one holds. Each criterion has an end-to-end test.
 | deleting or weakening a test in a fix branch creates a finding | stage1 1.6 |
 | the platform is developed through its own gate | stage1 1.8, CI |
 
-Not in the MVP: the web panel (dashboard on 127.0.0.1), Codex and OpenCode adapters,
+| the web panel on 127.0.0.1 shows and drives the loop but cannot approve | stage1 1.9 |
+| each module works alone and can be switched off without breaking the others | modules.sh |
+
+Not in the MVP: Codex and OpenCode adapters,
 reachability, licenses, containers, SAST/DAST, mutation testing, coverage.
 
 ## Decisions taken in this first version

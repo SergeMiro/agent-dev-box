@@ -130,9 +130,7 @@ pub fn fix(e: &Engine, id: &str, o: &FixOpts) -> Result<(Value, i32)> {
     if !f.is_open() {
         return Ok((json!({"status": "already_fixed", "finding": id}), exit::CLEAN));
     }
-    let m = e
-        .module(&f.module)
-        .with_context(|| format!("module {} has no fix loop (imported findings close by re-importing)", f.module))?;
+    let m = e.module(&f.module).with_context(|| e.unavailable(&f.module))?;
     let ctx = e.ctx(&f.module);
     let plan: FixPlan = m.plan_fix(&ctx, &f)?;
     if o.dry_run {

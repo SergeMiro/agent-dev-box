@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>adbox</title>
+<link rel="stylesheet" href="/assets/app.css">
+<script src="/assets/app.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="brand">Agent Dev Box</div>
+  <div id="root" class="muted"></div>
+  <div class="actions">
+    <button id="btn-scan">Scan</button>
+    <button id="btn-verify-all">Verify all</button>
+    <button id="btn-refresh" class="ghost">Refresh</button>
+  </div>
+</header>
+<main>
+  <section id="notice" class="notice" hidden></section>
+  <section class="gate">
+    <div id="verdict" class="verdict">…</div>
+    <div class="cards" id="cards"></div>
+    <ul id="notes" class="notes"></ul>
+  </section>
+  <section>
+    <h2>Findings <label class="small"><input type="checkbox" id="show-all"> include fixed</label></h2>
+    <table id="findings">
+      <thead><tr><th>Severity</th><th>Module</th><th>Rule</th><th>Title</th><th>Policy</th><th>Status</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p id="findings-empty" class="muted" hidden>No findings.</p>
+  </section>
+  <section id="detail" hidden>
+    <h2 id="detail-title"></h2>
+    <div class="actions">
+      <button id="btn-verify">Verify</button>
+      <button id="btn-plan" class="ghost">Fix plan</button>
+      <button id="btn-fix">Fix in a branch</button>
+      <button id="btn-close" class="ghost">Close</button>
+    </div>
+    <div id="detail-body"></div>
+  </section>
+  <section>
+    <h2>Approvals</h2>
+    <p class="muted">The panel never approves. A human signs in a terminal with a key outside the repository.</p>
+    <div id="approvals"></div>
+  </section>
+  <section>
+    <h2>Journal <span id="chain" class="pill"></span></h2>
+    <table id="journal">
+      <thead><tr><th>#</th><th>Time</th><th>Actor</th><th>Event</th><th>Data</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+  <section>
+    <h2>Modules</h2>
+    <div id="modules" class="modules"></div>
+  </section>
+  <section>
+    <h2>Last command output</h2>
+    <pre id="output" class="output muted">nothing run yet</pre>
+  </section>
+</main>
+</body>
+</html>

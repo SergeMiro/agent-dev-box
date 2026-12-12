@@ -63,7 +63,8 @@ pub fn pre_tool_use(e: &Engine, input: &Value, fetch: &dyn pkgcheck::Fetch) -> V
                 e.audit("hook.denied", json!({"tool": tool, "command": cmd, "reason": "protected"}));
                 return deny("adbox: this command may modify .adbox/, which only a human changes.".into());
             }
-            let targets = install::parse(cmd);
+            // the package check belongs to supply-chain: off with the module
+            let targets = if e.is_enabled("supply-chain") { install::parse(cmd) } else { vec![] };
             if targets.is_empty() {
                 return Value::Null;
             }
@@ -99,27 +100,31 @@ pub fn pre_tool_use(e: &Engine, input: &Value, fetch: &dyn pkgcheck::Fetch) -> V
 /// Stop hook: re-run the fast checks, then the gate.
 pub fn stop(e: &Engine, _input: &Value) -> Value {
     let vm = adbox_modules::verification::Verification;
-    match vm.detect(&e.ctx("verification")) {
-        Ok(found) => {
-            if let Ok(rep) = e.store.merge_scan("verification", found) {
-                // fast and deterministic: what this run no longer sees is closed by code, not by the agent
-                for id in rep.not_seen {
-                    let integrity =
-                        e.store.get(&id).ok().flatten().is_some_and(|f| {
+    // a disabled module is not run at all: an empty result here would wrongly close its findings
+    let fast = if e.is_enabled("verification") { Some(vm.detect(&e.ctx("verification"))) } else { None };
+    match fast {
+        None => {}
+        Some(fast) => match fast {
+            Ok(found) => {
+                if let Ok(rep) = e.store.merge_scan("verification", found) {
+                    // fast and deterministic: what this run no longer sees is closed by code, not by the agent
+                    for id in rep.not_seen {
+                        let integrity = e.store.get(&id).ok().flatten().is_some_and(|f| {
                             ["test-deleted", "test-weakened", "test-skipped"].contains(&f.rule.as_str())
                         });
-                    if !integrity {
-                        continue;
+                        if !integrity {
+                            continue;
+                        }
+                        let _ = e.store.record_verify(
+                            &id,
+                            false,
+                            adbox_core::Evidence::new("verify", "test-integrity re-run by the Stop hook: gone"),
+                        );
                     }
-                    let _ = e.store.record_verify(
-                        &id,
-                        false,
-                        adbox_core::Evidence::new("verify", "test-integrity re-run by the Stop hook: gone"),
-                    );
                 }
             }
-        }
-        Err(err) => eprintln!("adbox: verification failed in stop hook: {err}"),
+            Err(err) => eprintln!("adbox: verification failed in stop hook: {err}"),
+        },
     }
     let g = match gate::gate(e) {
         Ok(g) => g,

@@ -14,6 +14,8 @@ adbox scan                     # run the modules, record findings
 adbox gate                     # 0 clean · 1 open findings · 2 run error · 3 a human must decide
 adbox fix --id sc-3f1a… --pr   # vulnerable dependency → branch → tests → verified commit → PR
 adbox agent-install --agent claude   # Stop hook, PreToolUse hook, MCP server
+adbox module --disable secrets # switch a module off (a protected change: a human signs it)
+adbox serve                    # web panel on 127.0.0.1, prints the URL with a one-time token
 ```
 
 ## Principles
@@ -47,7 +49,7 @@ adbox agent-install --agent claude   # Stop hook, PreToolUse hook, MCP server
 | Journal: append-only hash chain, `adbox audit --verify` | done |
 | Runner: tools pinned by SHA-256, run without credentials in the environment | done |
 | Fix Loop: branch → change → test integrity → boundaries → tests → re-verify → commit → PR; rollback on failure | done |
-| One command registry → CLI subcommands and MCP tools | done |
+| One command registry → CLI subcommands, MCP tools and the HTTP API | done |
 | MCP server (stdio): `status`, `next`, `explain`, `run`, `verify`, `gate`, `request_approval` | done |
 | Claude Code hooks: Stop (gate), PreToolUse (package check, `.adbox/` guard, human-only commands) | done |
 | **Supply Chain:** OSV-Scanner, minimal safe version, deterministic upgrade for npm / Cargo / pip | done |
@@ -55,7 +57,8 @@ adbox agent-install --agent claude   # Stop hook, PreToolUse hook, MCP server
 | **Secrets (AppSec minimum):** Betterleaks or Gitleaks; the secret value is never stored | done |
 | **Verification minimum:** deleted / weakened / skipped tests in a diff, project test run | done |
 | SARIF import from any scanner (Opengrep, CodeQL, zizmor, Trivy...) | done |
-| Web panel on 127.0.0.1, HTTP API | not yet |
+| Web panel and HTTP API on 127.0.0.1 (token, Host/Origin checks, strict CSP; never approves) | done |
+| Modules switched on and off one by one (`adbox module`, or the panel) | done |
 | Codex and OpenCode adapters | next |
 | Sandbox (Landlock/seccomp/Seatbelt), egress proxy, secret broker | phase 3 |
 | Cedar policies, WASM module host | later |
@@ -88,6 +91,25 @@ $ adbox fix --id sc-da1da18ba4bd --pr
 
 The finding stays open on `main` until the branch is merged and `adbox verify` runs there.
 
+## Modules on and off
+
+`[modules] enabled` in `.adbox/config.toml` lists the active modules. `adbox module --enable X
+--disable Y` edits that line only. A disabled module does not scan, verify, fix or run in hooks
+(the package check belongs to supply-chain, the Stop-hook test check to verification), and its
+open findings stop counting in the gate and in `next`. They are kept, not closed: switch the module
+back on and they count again. Core guards stay on whatever is enabled: the `.adbox/` write guard,
+the human-only command guard, the fix loop's own test-integrity and boundary checks, and imported
+SARIF findings. `config.toml` is protected, so the gate answers 3 until a human signs the change.
+
+## Web panel
+
+`adbox serve [--port 7878]` serves the panel and `POST /api/<command>` on 127.0.0.1. The API is
+generated from the command registry and returns `{exit_code, result}` like the MCP tools. Every
+API call needs the token printed at start (the panel reads it from the URL fragment); a foreign
+`Host` (DNS rebinding) or `Origin` is refused. The panel runs scans, verifies, shows fix plans,
+runs the fix loop in a branch and switches modules. It never approves: `approve`, `deny` and
+`tools-pin` answer 403 there, because any local process, the agent included, can reach 127.0.0.1.
+
 ## Layout
 
 ```
@@ -112,6 +134,7 @@ The finding stays open on `main` until the branch is merged and `adbox verify` r
 | `adbox-modules` | supply-chain, secrets, verification, SARIF import, package check, project model |
 | `adbox-engine` | gate, approvals, fix loop, hooks, command registry |
 | `adbox-mcp` | MCP server generated from the registry |
+| `adbox-web` | web panel and HTTP API generated from the registry |
 | `adbox-cli` | the `adbox` binary |
 
 ## Tests
@@ -119,7 +142,8 @@ The finding stays open on `main` until the branch is merged and `adbox verify` r
 ```
 cargo test                          # unit tests
 bash tests/e2e/stage0-core.sh       # phase 0 exit criterion and core guarantees
-bash tests/e2e/stage1-mvp.sh        # the seven MVP acceptance criteria, real tools and network
+bash tests/e2e/stage1-mvp.sh        # the seven MVP acceptance criteria and the panel, real tools and network
+bash tests/e2e/modules.sh           # every module alone, then switched on and off in combinations
 ```
 
 Stage 1 builds vulnerable Node, Rust and Python projects on the fly (no vulnerable lockfile is

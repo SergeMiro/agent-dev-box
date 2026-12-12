@@ -178,6 +178,60 @@ check "secrets start in shadow: reported as would-block, not blocking" '(.would_
 assert "secret value is not stored anywhere in .adbox/state" '! grep -rq "$TOKEN" $P/.adbox/state'
 assert "raw engine report deleted" '[ -z "$(ls $P/.adbox/state/evidence | grep secrets)" ]'
 
+section "1.9 web panel and HTTP API on 127.0.0.1"
+P=$WORK/panel; setup node "$P"
+serve_start "$P"
+assert "serve printed a URL with a 64-hex token in the fragment" '[[ "$PANEL_URL" =~ ^http://127\.0\.0\.1:[0-9]+/#token=[0-9a-f]{64}$ ]]'
+assert "listens on 127.0.0.1 only" 'ss -ltnH "sport = :$PANEL_PORT" | awk "{print \$4}" | grep -qx "127.0.0.1:$PANEL_PORT"'
+H=$(curl -s -D - -o "$WORK/index.html" "$PANEL/")
+assert "GET / serves the panel" 'grep -q "Agent Dev Box" "$WORK/index.html"'
+assert "strict CSP, no inline script" 'printf "%s" "$H" | grep -qi "content-security-policy: default-src .none.; script-src .self." && ! grep -q "<script>" "$WORK/index.html"'
+assert "assets load" '[ "$(curl -s -o /dev/null -w "%{http_code}" "$PANEL/assets/app.js")" = 200 ] && [ "$(curl -s -o /dev/null -w "%{http_code}" "$PANEL/assets/app.css")" = 200 ]'
+rc=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PANEL/api/status" -H 'Content-Type: application/json' -d '{}')
+assert "API without the token: 401" '[ "$rc" = 401 ]'
+rc=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PANEL/api/status" -H "Authorization: Bearer $(printf '0%.0s' $(seq 64))" -H 'Content-Type: application/json' -d '{}')
+assert "API with a wrong token: 401" '[ "$rc" = 401 ]'
+api status '{}' -H 'Host: attacker.example'
+assert "DNS rebinding (foreign Host): 403" '[ "$rc" = 403 ]'
+api status '{}' -H 'Origin: https://attacker.example'
+assert "foreign Origin: 403" '[ "$rc" = 403 ]'
+rc=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PANEL/api/scan" -H "Authorization: Bearer $PANEL_TOKEN" -H 'Content-Type: text/plain' -d '{}')
+assert "non-JSON POST (form CSRF shape): 415" '[ "$rc" = 415 ]'
+api scan
+assert "scan over HTTP: 200" '[ "$rc" = 200 ]'
+check "same result shape as MCP: {exit_code, result}" '.exit_code == 0 and (.result.scan["supply-chain"].found >= 1)'
+api gate
+check "gate over HTTP: exit 1 like the CLI" '.exit_code == 1'
+agent gate --root "$P"; CLI_GATE=$(printf '%s' "$out" | jq -c '[.verdict, .exit_code, (.blocking|map(.id))]')
+api gate
+check "HTTP gate equals CLI gate" "[.result.verdict, .result.exit_code, (.result.blocking|map(.id))] == $CLI_GATE"
+api findings
+ID=$(printf '%s' "$out" | jq -r '.result.findings[0].id')
+api explain "{\"id\":\"$ID\"}"
+check "explain over HTTP" ".result.finding.id == \"$ID\" and .result.plan != null"
+api fix "{\"id\":\"$ID\",\"dry_run\":true}"
+check "fix plan over HTTP" '.result.status == "plan"'
+api approve '{"protected":true}'
+assert "approve over HTTP: 403" '[ "$rc" = 403 ]'
+check "refused as human-only" '.result.error | test("human-only")'
+api tools_pin
+assert "tools-pin over HTTP: 403" '[ "$rc" = 403 ]'
+api run '{"command":"gate"}'
+assert "run is not offered over HTTP: 404" '[ "$rc" = 404 ]'
+api status '{"bogus":1}'
+check "unknown argument: exit 2 from the registry" '.exit_code == 2 and (.result.error | test("unknown argument"))'
+rc=$(curl -s -o /dev/null -w '%{http_code}' "$PANEL/api/commands" -H "Authorization: Bearer $PANEL_TOKEN")
+assert "GET /api/commands: 200" '[ "$rc" = 200 ]'
+out=$(curl -s "$PANEL/api/commands" -H "Authorization: Bearer $PANEL_TOKEN")
+check "command list comes from the registry, without human-only commands" '([.commands[].name] | index("scan") != null) and ([.commands[].name] | index("approve") == null)'
+head -c 1200000 /dev/zero | tr '\0' ' ' > "$WORK/big.json"
+rc=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PANEL/api/status" -H "Authorization: Bearer $PANEL_TOKEN" -H 'Content-Type: application/json' --data-binary @"$WORK/big.json")
+assert "body over 1 MiB: 413" '[ "$rc" = 413 ]'
+serve_stop
+agent audit --root "$P"
+check "refusals and the panel start are journaled" '([.entries[] | select(.event == "approval.refused" and .data.via == "Http")] | length) >= 2 and ([.entries[] | select(.event == "web.started")] | length) == 1'
+agent audit --verify --root "$P";             expect "journal chain still intact" 0
+
 section "1.8 the platform runs its own gate"
 SELF=$WORK/self; mkdir -p "$SELF"; rsync -a --exclude target --exclude .git --exclude .adbox "$REPO/" "$SELF/"; git_repo "$SELF"
 agent init --root "$SELF" >/dev/null

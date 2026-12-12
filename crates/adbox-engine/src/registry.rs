@@ -35,6 +35,8 @@ pub enum Via {
     Cli,
     Mcp,
     Run,
+    /// Local web panel / HTTP API on 127.0.0.1.
+    Http,
 }
 
 pub struct Call<'a> {
@@ -255,6 +257,18 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         c("modules", "Module manifests: capabilities, permissions, rules", Low, true, false, vec![], h_modules),
         c(
+            "module",
+            "Enable or disable modules in .adbox/config.toml (a protected change: a human signs it)",
+            Medium,
+            true,
+            false,
+            vec![
+                a("enable", List, false, "module id to enable (repeatable)"),
+                a("disable", List, false, "module id to disable (repeatable)"),
+            ],
+            h_module,
+        ),
+        c(
             "run",
             "Run any agent-allowed command by name (keeps the MCP surface small)",
             Low,
@@ -373,7 +387,12 @@ fn h_status(c: &Call) -> Result<Outcome> {
     let mut by_sev: BTreeMap<&str, usize> = BTreeMap::new();
     let mut by_module: BTreeMap<String, usize> = BTreeMap::new();
     let mut open = 0;
+    let mut disabled = 0;
     for f in all.iter().filter(|f| f.is_open()) {
+        if !e.counts(f) {
+            disabled += 1;
+            continue;
+        }
         open += 1;
         *by_sev.entry(f.severity.as_str()).or_default() += 1;
         *by_module.entry(f.module.clone()).or_default() += 1;
@@ -381,13 +400,14 @@ fn h_status(c: &Call) -> Result<Outcome> {
     let g = gate::gate(&e)?;
     Ok(Outcome::ok(json!({
         "root": e.root.display().to_string(),
-        "findings": {"open": open, "fixed": all.len() - open, "by_severity": by_sev, "by_module": by_module},
+        "findings": {"open": open, "disabled": disabled, "fixed": all.iter().filter(|f| !f.is_open()).count(), "by_severity": by_sev, "by_module": by_module},
         "gate": {"verdict": g.verdict, "exit_code": g.exit_code, "blocking": g.blocking.len(), "would_block": g.would_block.len(),
                   "ask": g.ask.len(), "waived": g.waived.len()},
         "protected_approved": g.protected.approved,
         "pending_approvals": g.pending_approvals.len(),
         "project": e.project,
         "modules": e.config.modules.enabled,
+        "modules_disabled": e.modules.iter().map(|m| m.manifest().id).filter(|id| !e.is_enabled(id)).collect::<Vec<_>>(),
     })))
 }
 
@@ -398,7 +418,7 @@ fn h_next(c: &Call) -> Result<Outcome> {
         .store
         .findings()?
         .into_iter()
-        .filter(|f| f.is_open() && e.waivers.active_for(f, &today).is_none())
+        .filter(|f| f.is_open() && e.counts(f) && e.waivers.active_for(f, &today).is_none())
         .filter_map(|f| {
             let rank = match e.policy.decide(&f) {
                 Decision::Block => 0,
@@ -437,7 +457,8 @@ fn h_explain(c: &Call) -> Result<Outcome> {
     let waiver = e.waivers.active_for(&f, &adbox_core::today()).cloned();
     let (mode, min) = e.policy.rule_cfg(&f.module, &f.rule);
     Ok(Outcome::ok(json!({
-        "finding": f, "decision": decision_str(e.policy.decide(&f)),
+        "decision": if e.counts(&f) { decision_str(e.policy.decide(&f)) } else { "disabled" },
+        "finding": f,
         "policy": {"mode": mode, "min_severity": min}, "waiver": waiver,
         "attempts": e.store.counter("attempts", &f.id)?, "plan": plan, "prevention": prevention,
     })))
@@ -452,7 +473,7 @@ fn h_findings(c: &Call) -> Result<Outcome> {
         .filter(|f| b(c, "all") || f.is_open())
         .filter(|f| s(c, "module").is_none_or(|m| f.module == m))
         .map(|f| {
-            let d = decision_str(e.policy.decide(&f));
+            let d = if e.counts(&f) { decision_str(e.policy.decide(&f)) } else { "disabled" };
             let mut v = serde_json::to_value(&f).unwrap_or_default();
             v["decision"] = json!(d);
             v
@@ -508,9 +529,7 @@ fn h_verify(c: &Call) -> Result<Outcome> {
     for id in ids {
         let f = finding(&e, &id)?;
         let Some(m) = e.module(&f.module) else {
-            results.push(
-                json!({"id": id, "error": format!("{} findings are verified by re-importing their SARIF", f.module)}),
-            );
+            results.push(json!({"id": id, "error": e.unavailable(&f.module)}));
             still += 1;
             continue;
         };
@@ -555,7 +574,7 @@ fn h_fix(c: &Call) -> Result<Outcome> {
 fn h_prevent(c: &Call) -> Result<Outcome> {
     let e = engine(c)?;
     let f = finding(&e, s(c, "id").unwrap())?;
-    let m = e.module(&f.module).with_context(|| format!("module {} not available", f.module))?;
+    let m = e.module(&f.module).with_context(|| e.unavailable(&f.module))?;
     Ok(Outcome::ok(json!({"finding": f.id, "prevention": m.prevent(&e.ctx(&f.module), &f)?})))
 }
 
@@ -677,6 +696,47 @@ fn h_modules(c: &Call) -> Result<Outcome> {
         })
         .collect();
     Ok(Outcome::ok(json!({"modules": ms})))
+}
+
+fn h_module(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let list = |k: &str| -> Vec<String> {
+        c.args
+            .get(k)
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    };
+    let (on, off) = (list("enable"), list("disable"));
+    if on.is_empty() && off.is_empty() {
+        bail!("give --enable <module> and/or --disable <module>");
+    }
+    let known: Vec<String> = e.modules.iter().map(|m| m.manifest().id).collect();
+    for id in on.iter().chain(&off) {
+        if !known.contains(id) {
+            bail!("unknown module {id}; known: {}", known.join(", "));
+        }
+        if on.contains(id) && off.contains(id) {
+            bail!("{id} is both enabled and disabled");
+        }
+    }
+    let before = e.config.modules.enabled.clone();
+    // keep the built-in order so the file does not churn
+    let after: Vec<String> =
+        known.iter().filter(|id| on.contains(id) || (before.contains(id) && !off.contains(id))).cloned().collect();
+    if after == before {
+        return Ok(Outcome::ok(json!({"enabled": after, "changed": false})));
+    }
+    crate::config::write_enabled(&e.dir.join("config.toml"), &after)?;
+    e.audit("modules.changed", json!({"before": before, "after": after}));
+    let e = Engine::open(&e.root)?;
+    let g = gate::gate(&e)?;
+    Ok(Outcome::with(
+        json!({"enabled": after, "changed": true, "disabled": known.iter().filter(|id| !after.contains(id)).collect::<Vec<_>>(),
+               "protected_approved": g.protected.approved,
+               "next": "config.toml is protected: the gate answers 3 until a human runs `adbox approve --protected`"}),
+        g.exit_code.max(if g.protected.approved { exit::CLEAN } else { exit::HUMAN }),
+    ))
 }
 
 fn h_run(c: &Call) -> Result<Outcome> {

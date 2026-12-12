@@ -31,6 +31,8 @@ pub struct GateReport {
     pub would_block: Vec<GateItem>,
     pub waived: Vec<GateItem>,
     pub ignored: usize,
+    /// Open findings of modules switched off in config.toml.
+    pub disabled: usize,
     pub pending_approvals: Vec<Value>,
     pub protected: approvals::ProtectedStatus,
     pub notes: Vec<String>,
@@ -60,6 +62,7 @@ pub fn gate(e: &Engine) -> Result<GateReport> {
         would_block: vec![],
         waived: vec![],
         ignored: 0,
+        disabled: 0,
         pending_approvals: vec![],
         notes: vec![],
         protected,
@@ -71,6 +74,10 @@ pub fn gate(e: &Engine) -> Result<GateReport> {
         ));
     }
     for f in e.store.findings()?.iter().filter(|f| f.is_open()) {
+        if !e.counts(f) {
+            r.disabled += 1;
+            continue;
+        }
         let decision = e.policy.decide(f);
         if decision == Decision::Ignore {
             r.ignored += 1;
@@ -88,6 +95,9 @@ pub fn gate(e: &Engine) -> Result<GateReport> {
             Decision::Shadow => r.would_block.push(item(e, f, None)),
             Decision::Ignore => {}
         }
+    }
+    if r.disabled > 0 {
+        r.notes.push(format!("{} open finding(s) belong to disabled modules and are not counted", r.disabled));
     }
     r.pending_approvals = approvals::pending(e)?.into_iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
 

@@ -1,0 +1,18 @@
+[package]
+name = "adbox-web"
+description = "Agent Dev Box web panel and HTTP API on 127.0.0.1, generated from the command registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+adbox-engine.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+getrandom.workspace = true
+tiny_http = "0.12"
+
+[dev-dependencies]
+tempfile.workspace = true

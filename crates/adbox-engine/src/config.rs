@@ -83,3 +83,60 @@ impl Config {
         self.sections.get(module).and_then(|v| serde_json::to_value(v).ok()).unwrap_or(serde_json::Value::Null)
     }
 }
+
+/// Rewrite only the `enabled = [...]` line of `[modules]`, keeping comments and everything else.
+pub fn write_enabled(path: &std::path::Path, enabled: &[String]) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let line = format!("enabled = [{}]", enabled.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", "));
+    let mut out = Vec::new();
+    let (mut in_modules, mut done) = (false, false);
+    for l in text.lines() {
+        let t = l.trim_start();
+        if t.starts_with('[') {
+            if in_modules && !done {
+                out.push(line.clone());
+                done = true;
+            }
+            in_modules = t.starts_with("[modules]");
+        }
+        if in_modules && !done && t.starts_with("enabled") && t[7..].trim_start().starts_with('=') {
+            out.push(line.clone());
+            done = true;
+            continue;
+        }
+        out.push(l.to_string());
+    }
+    if !done {
+        if !in_modules {
+            out.push(String::new());
+            out.push("[modules]".into());
+        }
+        out.push(line);
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    // the result must still parse, or nothing is written
+    let _: Config = toml::from_str(&s)?;
+    std::fs::write(path, s)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_only_the_enabled_line() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "# head\n[modules]\nenabled = [\"a\", \"b\"]   # note\n\n[runner]\nrequire_pins = true\n")
+            .unwrap();
+        write_enabled(&p, &["b".into()]).unwrap();
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(s, "# head\n[modules]\nenabled = [\"b\"]\n\n[runner]\nrequire_pins = true\n");
+        std::fs::write(&p, "[runner]\nrequire_pins = true\n").unwrap();
+        write_enabled(&p, &[]).unwrap();
+        let c: Config = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(c.modules.enabled.is_empty());
+    }
+}

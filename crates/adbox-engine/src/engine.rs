@@ -67,8 +67,32 @@ impl Engine {
         Ok(Self { root, dir, config, policy, waivers, store, runner, modules: adbox_modules::builtin(), project })
     }
 
+    /// An enabled built-in module. A disabled module does nothing: no scan, verify, fix or hook.
     pub fn module(&self, id: &str) -> Option<&dyn Module> {
-        self.modules.iter().find(|m| m.manifest().id == id).map(|m| m.as_ref())
+        self.modules.iter().find(|m| m.manifest().id == id && self.is_enabled(id)).map(|m| m.as_ref())
+    }
+
+    pub fn is_builtin(&self, id: &str) -> bool {
+        self.modules.iter().any(|m| m.manifest().id == id)
+    }
+
+    pub fn is_enabled(&self, id: &str) -> bool {
+        self.config.modules.enabled.iter().any(|m| m == id)
+    }
+
+    /// Findings of a disabled built-in module do not count anywhere (gate, next, hooks).
+    /// Imported SARIF findings (`import/<tool>`) are not owned by a built-in module and always count.
+    pub fn counts(&self, f: &adbox_core::Finding) -> bool {
+        !self.is_builtin(&f.module) || self.is_enabled(&f.module)
+    }
+
+    /// Why a module cannot act on a finding, for error messages.
+    pub fn unavailable(&self, id: &str) -> String {
+        if self.is_builtin(id) {
+            format!("module {id} is disabled in .adbox/config.toml (`adbox module --enable {id}`)")
+        } else {
+            format!("{id} findings come from an import; they close by re-importing a newer report")
+        }
     }
 
     pub fn enabled(&self) -> Vec<&dyn Module> {

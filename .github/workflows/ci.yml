@@ -50,6 +50,8 @@ jobs:
         run: bash tests/e2e/stage0-core.sh
       - name: "e2e stage 1: MVP acceptance criteria"
         run: bash tests/e2e/stage1-mvp.sh
+      - name: e2e modules (each alone, on and off)
+        run: bash tests/e2e/modules.sh
 
       - name: adbox gate on adbox itself
         run: |
