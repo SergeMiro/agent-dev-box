@@ -41,7 +41,7 @@ adbox serve                    # web panel on 127.0.0.1, prints the URL with a o
 10. **The platform is a target too.** Pinned tools, a scrubbed environment for them,
     a hash-chained journal, its own CI goes through its own gate.
 
-## What works today (phases 0 to 3)
+## What works today (phases 0 to 4)
 
 | Part | Status |
 |---|---|
@@ -74,6 +74,8 @@ adbox serve                    # web panel on 127.0.0.1, prints the URL with a o
 | **Agent Guard:** red-team escape probes inside the sandbox on every scan | done |
 | **SAST:** opengrep, pinned, no network, bundled rules plus signed project rules, shadow by default | done |
 | **AI Security:** ShieldTrail adapter (completed attack chains, alerts, policy regressions on replay) | done |
+| **Test environments:** `adbox env up/down/status/rollback`, one worktree per deployed commit, optional release gate | done |
+| **Runtime:** OTLP/HTTP JSON intake; an error becomes a finding with trace, request, stack and the causing commit (`git blame` at the deployed commit); fix = revert, verified by replaying the request | done |
 | Codex and OpenCode adapters | next |
 | macOS sandbox (Seatbelt) | later |
 | Cedar policies, WASM module host | later |
@@ -136,6 +138,22 @@ broker, and adbox itself (state, journal, key) stays outside, reached over a tok
 `tests/e2e/stage3-protection.sh` makes a naive agent obey an attacker's issue on a machine full of
 canary secrets with an attacker server listening: nothing arrives, the agent never sees a secret,
 every attempt is journalled. How it works and what it does not cover: [docs/SANDBOX.md](docs/SANDBOX.md).
+
+## The exit criterion of phase 4
+
+*An error in a test environment becomes a PR with the trace and the causing commit.*
+
+```
+$ adbox serve &                      # OTLP intake on 127.0.0.1, ingest token in state/ingest.token
+$ adbox env up                       # deploys HEAD in its own worktree, OTEL_* set for the app
+$ curl 127.0.0.1:<port>/price?qty=3  # 500
+$ adbox next                         # TypeError in src/price.js:4, caused by "pricing: volume discounts"
+$ adbox fix --id ru-... --pr         # revert, tests, replay of GET /price?qty=3 on the fix, PR with the trace
+$ adbox env rollback                 # meanwhile, the previous deploy
+```
+
+`[delivery.envs.<name>]` in `config.toml` says how to start the app (`start`, `ready`, `setup`).
+`tests/e2e/stage4-delivery.sh` runs it end to end on a real node app.
 
 ## Task contracts
 
@@ -212,6 +230,7 @@ bash tests/e2e/stage1-mvp.sh        # the seven MVP acceptance criteria and the 
 bash tests/e2e/modules.sh           # every module alone, then switched on and off in combinations
 bash tests/e2e/stage2-verification.sh   # phase 2: exit criterion, contracts, coverage, mutation, RoleGraph
 bash tests/e2e/stage3-protection.sh     # phase 3: the attack through issue text, kill switch, probes, SAST, ShieldTrail
+bash tests/e2e/stage4-delivery.sh       # phase 4: runtime error in a test environment → PR with trace and causing commit
 ```
 
 `cargo test -p adbox-sandbox` also runs the jail against the real kernel (files, network, the proxy).

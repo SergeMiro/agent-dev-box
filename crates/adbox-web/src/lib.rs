@@ -128,6 +128,7 @@ impl Panel {
             ("GET", "/assets/app.css") => {
                 Resp { status: 200, content_type: "text/css; charset=utf-8", body: APP_CSS.into() }
             }
+            ("POST", "/v1/traces") | ("POST", "/v1/logs") => self.otlp(req, path),
             (_, p) if p.starts_with("/api/") => {
                 if !self.token_ok(req) {
                     return Resp::err(401, "missing or wrong token: open the URL `adbox serve` printed");
@@ -188,6 +189,59 @@ impl Panel {
 
 /// Serve until the process is stopped. Prints one JSON line with the URL (token in the fragment).
 impl Panel {
+    /// OTLP/HTTP JSON intake. Exporters authenticate with the ingest token (`state/ingest.token`,
+    /// handed to environments by `adbox env up` as `OTEL_EXPORTER_OTLP_HEADERS`), not the panel token.
+    fn otlp(&self, req: &Request, path: &str) -> Resp {
+        let e = match Engine::open(&self.root) {
+            Ok(e) => e,
+            Err(err) => return Resp::err(500, &format!("{err:#}")),
+        };
+        let token = match adbox_engine::envs::ingest_token(e.store.state_dir()) {
+            Ok(t) => t,
+            Err(err) => return Resp::err(500, &format!("{err:#}")),
+        };
+        let given = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
+        if !given.is_some_and(|g| same(g, &token)) {
+            e.audit("otlp.refused", json!({"path": path, "reason": "missing or wrong ingest token"}));
+            return Resp::err(
+                401,
+                "missing or wrong ingest token (OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer <state/ingest.token>)",
+            );
+        }
+        if !req.header("content-type").is_some_and(|c| c.trim_start().starts_with("application/json")) {
+            return Resp::err(415, "adbox takes OTLP/HTTP JSON: set OTEL_EXPORTER_OTLP_PROTOCOL=http/json");
+        }
+        let doc: Value = match serde_json::from_slice(req.body) {
+            Ok(v) => v,
+            Err(err) => return Resp::err(400, &format!("invalid OTLP JSON: {err}")),
+        };
+        let errs = if path == "/v1/logs" {
+            adbox_modules::otlp::errors_from_logs(&doc)
+        } else {
+            adbox_modules::otlp::errors_from_traces(&doc)
+        };
+        if let Err(err) = adbox_modules::runtime::ingest(e.store.state_dir(), &errs) {
+            return Resp::err(500, &format!("{err:#}"));
+        }
+        let mut new = vec![];
+        if !errs.is_empty() {
+            e.audit("otlp.errors", json!({"path": path, "errors": errs.len()}));
+            if let Some(m) = e.module(adbox_modules::runtime::MODULE) {
+                match m
+                    .detect(&e.ctx(adbox_modules::runtime::MODULE))
+                    .and_then(|f| e.merge(adbox_modules::runtime::MODULE, f))
+                {
+                    Ok(rep) => {
+                        new = rep.new.clone();
+                        new.extend(rep.reopened.clone());
+                    }
+                    Err(err) => e.audit("scan.error", json!({"module": "runtime", "error": err.to_string()})),
+                }
+            }
+        }
+        Resp::json(200, json!({"partialSuccess": {}, "adbox": {"errors": errs.len(), "findings": new}}))
+    }
+
     /// Agent hooks of a sandboxed agent, run here on the trusted side against this panel's project
     /// (the `cwd` in the hook input is ignored: the sandbox cannot point adbox at another project).
     fn hook(&self, kind: &str, body: &[u8]) -> Resp {
@@ -251,6 +305,12 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
     let (server, port) = bind(port)?;
     let panel = Panel { root: root.clone(), token: new_token()?, port };
     engine.audit("web.started", json!({"addr": format!("127.0.0.1:{port}")}));
+    // `adbox env up` finds the OTLP endpoint here
+    std::fs::write(
+        engine.store.state_dir().join("serve.json"),
+        serde_json::to_vec(&json!({"port": port, "pid": std::process::id()}))?,
+    )?;
+    adbox_engine::envs::ingest_token(engine.store.state_dir())?;
     drop(engine);
     let url = format!("http://127.0.0.1:{port}/#token={}", panel.token);
     let mut out = std::io::stdout().lock();

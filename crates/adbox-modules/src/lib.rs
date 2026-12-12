@@ -5,8 +5,10 @@ pub mod agent_guard;
 pub mod ai_security;
 pub mod deep;
 pub mod install;
+pub mod otlp;
 pub mod pkgcheck;
 pub mod project;
+pub mod runtime;
 pub mod sarif;
 pub mod sast;
 pub mod secrets;
@@ -27,6 +29,7 @@ pub fn builtin() -> Vec<Box<dyn Module>> {
         Box::new(agent_guard::AgentGuard),
         Box::new(sast::Sast),
         Box::new(ai_security::AiSecurity),
+        Box::new(runtime::Runtime),
     ]
 }
 

@@ -321,6 +321,38 @@ pub fn commands() -> Vec<CommandSpec> {
             h_module,
         ),
         c(
+            "env_up",
+            "Deploy a commit (default HEAD) to a test environment with telemetry to adbox; replaces what runs there",
+            Medium,
+            true,
+            false,
+            vec![
+                a("name", Str, false, "environment in [delivery.envs] (default: the first)"),
+                a("commit", Str, false, "commit or ref (default HEAD)"),
+                a("gate", Bool, false, "release gate: refuse unless `adbox gate` passes"),
+            ],
+            h_env_up,
+        ),
+        c(
+            "env_down",
+            "Stop a test environment",
+            Low,
+            true,
+            false,
+            vec![a("name", Str, false, "environment")],
+            h_env_down,
+        ),
+        c("env_status", "Test environments: running commit, port, history", Low, true, false, vec![], h_env_status),
+        c(
+            "env_rollback",
+            "Redeploy the commit an environment ran before the current one",
+            Medium,
+            true,
+            false,
+            vec![a("name", Str, false, "environment")],
+            h_env_rollback,
+        ),
+        c(
             "kill",
             "Kill switch: stop sandboxed agent sessions and everything they started; their proxy refuses from then on",
             Low,
@@ -1014,6 +1046,36 @@ fn h_run(c: &Call) -> Result<Outcome> {
         Some(_) => bail!("args must be an object"),
     };
     Ok(dispatch(spec.name, c.root, &args, Via::Run))
+}
+
+fn h_env_up(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    if b(c, "gate") {
+        let g = gate::gate(&e)?;
+        if g.exit_code != exit::CLEAN {
+            e.audit("env.gate_refused", json!({"env": s(c, "name"), "verdict": g.verdict}));
+            return Ok(Outcome::with(
+                json!({"ok": false, "error": format!("release gate: {} ({} blocking)", g.verdict, g.blocking.len()), "gate": g}),
+                g.exit_code,
+            ));
+        }
+    }
+    Ok(Outcome::ok(crate::envs::up(&e, s(c, "name"), s(c, "commit"), "deploy")?))
+}
+
+fn h_env_down(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    Ok(Outcome::ok(crate::envs::down(&e, s(c, "name"))?))
+}
+
+fn h_env_status(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    Ok(Outcome::ok(crate::envs::status(&e)?))
+}
+
+fn h_env_rollback(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    Ok(Outcome::ok(crate::envs::rollback(&e, s(c, "name"))?))
 }
 
 fn h_kill(c: &Call) -> Result<Outcome> {

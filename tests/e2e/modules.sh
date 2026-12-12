@@ -55,7 +55,7 @@ for m in "${MODS[@]}"; do
   section "M.1 $m alone"
   only "$m"
   agent status --root "$P"
-  check "only $m enabled" "(.modules == [\"$m\"]) and (.modules_disabled | length == 7)"
+  check "only $m enabled" "(.modules == [\"$m\"]) and (.modules_disabled | length == 8)"
   agent scan --root "$P";                     expect "scan" 0
   check "scan ran $m and nothing else" ".scan | keys == [\"$m\"]"
   check "$m found its problem" ".scan[\"$m\"].found >= 1"

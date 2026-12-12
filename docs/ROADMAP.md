@@ -27,7 +27,7 @@ criterion of the previous one holds. Each criterion has an end-to-end test.
 | 1. MVP | Supply Chain, Fix Loop, secrets, hooks, panel | a vulnerability becomes a tested PR with one command on three stacks | **done**, `tests/e2e/stage1-mvp.sh`, `tests/e2e/modules.sh` |
 | 2. Verification | full Verification, RoleGraph adapter, Task Contract | a fix without a passing check never closes a finding, whatever the agent does | **done**, `tests/e2e/stage2-verification.sh` |
 | 3. Protection | sandbox, egress proxy, secret broker, SAST, ShieldTrail adapter, red team | a reproduced attack through issue text does not exfiltrate secrets | **done**, `tests/e2e/stage3-protection.sh` |
-| 4. Delivery | test environments, rollback, OTLP intake, incident as finding | an error in a test environment becomes a PR with the trace and the causing commit | next |
+| 4. Delivery | test environments, rollback, OTLP intake, incident as finding | an error in a test environment becomes a PR with the trace and the causing commit | **done**, `tests/e2e/stage4-delivery.sh` |
 | 5. Ecosystem | Code Health, Project Memory, WASM host, module registry | a third-party module installs and updates without rebuilding the platform | |
 
 ## MVP acceptance criteria
@@ -92,6 +92,28 @@ Not done in phase 3, although the module rows above name them: Agent Guard's aud
 own MCP servers and skills and its budgets; AppSec's IaC, API/DB checks, DAST and malicious-code
 review of PRs; an active red team against the product's AI features (AI Security reads ShieldTrail's
 recordings, it does not generate attacks); the macOS sandbox.
+
+## Phase 4 exit criterion
+
+A node app instrumented with OpenTelemetry (OTLP/HTTP JSON) has a history of good code, a docs commit,
+the commit that breaks `/price` for quantities without a discount entry (its unit test still passes),
+and an unrelated feature. `tests/e2e/stage4-delivery.sh`:
+
+| Step | Section |
+|---|---|
+| OTLP intake on 127.0.0.1 with its own ingest token (not the panel token); JSON only | 4.0 |
+| `adbox env up` deploys an exact commit in its own worktree, with telemetry pointed at adbox | 4.1 |
+| one failing request becomes a high `runtime-error` finding: trace id, request, stack, deployed commit | 4.2 |
+| `git blame` of the innermost project frame at the deployed commit names the causing commit, not HEAD | 4.2 |
+| the finding blocks the gate and a gated deploy | 4.2 |
+| `adbox env rollback` redeploys the previous commit; the request works again | 4.3 |
+| `adbox fix --pr` reverts the causing commit, runs the tests, starts the fixed app, replays the request, opens a PR whose body carries the trace, the request, the stack and the causing commit | 4.4 |
+| after the merge `verify` replays on main and closes it through the ledger; the same error later reopens the same finding | 4.5 |
+| ERROR log records count too; an error without a request to replay cannot be verified as fixed | 4.6 |
+| `adbox env down` leaves no process and no worktree | 4.7 |
+
+Not done in phase 4, although the Delivery and Runtime rows name them: CI health, migration safety,
+rollout strategies (canary, blue-green), infra drift, SLOs, performance and cost; OTLP protobuf.
 
 Not in the MVP: Codex and OpenCode adapters,
 reachability, licenses, containers, SAST/DAST, mutation testing, coverage.

@@ -4,6 +4,7 @@
 pub mod approvals;
 pub mod config;
 pub mod engine;
+pub mod envs;
 pub mod fixloop;
 pub mod gate;
 pub mod hooks;

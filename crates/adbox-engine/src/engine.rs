@@ -169,6 +169,10 @@ impl Engine {
                 cfg["test_command"] = json!(t);
             }
         }
+        if module == "runtime" {
+            cfg["delivery"] = self.config.section("delivery");
+            cfg["state_dir"] = json!(self.store.state_dir().display().to_string());
+        }
         if module == "agent-guard" {
             cfg["sandbox"] = self.config.section("sandbox");
             cfg["state_dir"] = json!(self.store.state_dir().display().to_string());

@@ -52,6 +52,10 @@ min_severity = "medium"
 mode = "enforce"       # a completed attack chain blocks; alerts are reported
 min_severity = "high"
 
+[rules.runtime]
+mode = "enforce"       # an error in a running environment blocks the release
+min_severity = "high"
+
 # Who may do what. Anything not listed: risk class decides (high = human).
 [actions]
 "pr.create" = "agent"
@@ -92,8 +96,8 @@ fn config(root: &Path) -> String {
 
 [modules]
 enabled = ["supply-chain", "secrets", "verification", "task-contract", "access"]
-# Phase 3 modules, off until set up: "agent-guard" (needs state_dir outside the project),
-# "sast" (needs opengrep pinned), "ai-security" (needs ShieldTrail events).
+# Off until set up: "agent-guard" (needs state_dir outside the project), "sast" (needs opengrep
+# pinned), "ai-security" (needs ShieldTrail events), "runtime" (needs [delivery.envs] and OTLP).
 
 [agent]
 # Headless agent for fixes without a deterministic plan. The task prompt is the last argument.
@@ -108,6 +112,12 @@ exclude = []               # directories osv-scanner skips
 
 [secrets]
 history = false            # true: also scan git history
+
+# Test environments for `adbox env up`; the app listens on $PORT and exports OTLP/HTTP JSON.
+# [delivery.envs.test]
+# start = ["npm", "start"]
+# ready = "/health"
+# setup = [["npm", "ci"]]
 
 # `adbox sandbox -- <agent>` (Linux, Landlock). Defaults shown; see docs/SANDBOX.md.
 # [sandbox]

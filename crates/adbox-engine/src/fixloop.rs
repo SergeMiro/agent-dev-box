@@ -250,7 +250,7 @@ pub fn fix(e: &Engine, id: &str, o: &FixOpts) -> Result<(Value, i32)> {
             e.store.set_counter("attempts", id, 0)?;
             let mut pr = Value::Null;
             if o.pr {
-                pr = match open_pr(root, &branch, &orig, &plan, &f.title, &detail) {
+                pr = match open_pr(root, &branch, &orig, &plan, &f, &detail) {
                     Ok(url) => json!({"url": url}),
                     Err(err) => json!({"error": err.to_string()}),
                 };
@@ -289,7 +289,15 @@ pub fn fix(e: &Engine, id: &str, o: &FixOpts) -> Result<(Value, i32)> {
     }
 }
 
-fn open_pr(root: &Path, branch: &str, base: &str, plan: &FixPlan, title: &str, detail: &Value) -> Result<String> {
+fn open_pr(
+    root: &Path,
+    branch: &str,
+    base: &str,
+    plan: &FixPlan,
+    f: &adbox_core::Finding,
+    detail: &Value,
+) -> Result<String> {
+    let title = &f.title;
     // Pushing needs the user's credentials, and repository config the agent may have written
     // (credential helpers, ssh commands, ext:: transports) would run with them. Inside a sandbox
     // session the branch is left for a human to push.
@@ -300,12 +308,14 @@ fn open_pr(root: &Path, branch: &str, base: &str, plan: &FixPlan, title: &str, d
     let out = Command::new("git").args(["push", "-q", "-u", "origin", branch]).current_dir(root).output()?;
     anyhow::ensure!(out.status.success(), "git push: {}", String::from_utf8_lossy(&out.stderr).trim());
     let body = format!(
-        "Opened by `adbox fix`.\n\n**Finding:** {title}\n**Plan:** {}\n**Mode:** {}\n**Files:** {}\n**Tests:** {}\n**Verify:** {}\n\nMerging is a human decision.",
+        "Opened by `adbox fix`.\n\n**Finding:** {title} (`{}`)\n**Plan:** {}\n**Mode:** {}\n**Files:** {}\n**Tests:** {}\n**Verify:** {}\n\n{}\n\nMerging is a human decision.",
+        f.id,
         plan.summary,
         detail["mode"],
         detail["files"],
         detail["tests"]["command"],
-        detail["verify"]["summary"]
+        detail["verify"]["summary"],
+        f.data["pr_context"].as_str().unwrap_or(&f.message)
     );
     let out = Command::new("gh")
         .args([
