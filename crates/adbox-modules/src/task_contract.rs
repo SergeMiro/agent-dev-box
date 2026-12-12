@@ -32,7 +32,6 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
-use std::process::Command;
 
 pub struct TaskContract;
 pub const MODULE: &str = "task-contract";
@@ -139,9 +138,7 @@ pub fn glob(pat: &str) -> Regex {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").args(args).current_dir(root).output().context("run git")?;
-    anyhow::ensure!(out.status.success(), "git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    adbox_runner::git(root, args)
 }
 
 /// Files changed since `base`: committed, staged, unstaged and untracked; `.adbox/` excluded.

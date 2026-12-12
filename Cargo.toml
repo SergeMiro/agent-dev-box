@@ -18,6 +18,7 @@ adbox-modules = { path = "crates/adbox-modules" }
 adbox-engine = { path = "crates/adbox-engine" }
 adbox-mcp = { path = "crates/adbox-mcp" }
 adbox-web = { path = "crates/adbox-web" }
+adbox-sandbox = { path = "crates/adbox-sandbox" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

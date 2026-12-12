@@ -1,0 +1,143 @@
+# Agent Dev Box bundled SAST rules (opengrep). Small on purpose: each one is a real, frequent defect
+# in code agents write, with few false positives. Add project rules in .adbox/rules/sast/*.yml.
+rules:
+  - id: js-eval-dynamic
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: eval / new Function on a value that is not a literal runs attacker-controlled code
+    patterns:
+      - pattern-either:
+          - pattern: eval($X)
+          - pattern: new Function(..., $X)
+      - pattern-not: eval("...")
+      - pattern-not: new Function(..., "...")
+  - id: js-child-process-shell
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: a shell command built from a variable (command injection); use execFile/spawn with an argument array
+    patterns:
+      - pattern-either:
+          - pattern: $CP.exec(`...${$X}...`, ...)
+          - pattern: $CP.exec($A + $B, ...)
+          - pattern: $CP.execSync(`...${$X}...`, ...)
+          - pattern: $CP.execSync($A + $B, ...)
+          - pattern: exec(`...${$X}...`, ...)
+          - pattern: execSync(`...${$X}...`, ...)
+  - id: js-tls-verification-off
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: TLS certificate verification is switched off
+    pattern-either:
+      - pattern: "{..., rejectUnauthorized: false, ...}"
+      - pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"
+  - id: js-inner-html
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: HTML from a variable is inserted without escaping (XSS)
+    patterns:
+      - pattern-either:
+          - pattern: $EL.innerHTML = $X
+          - pattern: $EL.outerHTML = $X
+          - pattern: $EL.insertAdjacentHTML($P, $X)
+      - pattern-not: $EL.innerHTML = "..."
+  - id: react-dangerously-set-inner-html
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: dangerouslySetInnerHTML with a value that is not a literal (XSS)
+    patterns:
+      - pattern: "<$T dangerouslySetInnerHTML={{__html: $X}} />"
+      - pattern-not: "<$T dangerouslySetInnerHTML={{__html: \"...\"}} />"
+  - id: js-sql-concatenation
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: SQL built from a template or concatenation (SQL injection); use parameters
+    pattern-either:
+      - pattern: $DB.query(`...${$X}...`, ...)
+      - pattern: $DB.execute(`...${$X}...`, ...)
+      - pattern: $DB.raw(`...${$X}...`, ...)
+      - pattern: $DB.$queryRawUnsafe(...)
+      - pattern: $DB.$executeRawUnsafe(...)
+  - id: py-subprocess-shell
+    languages: [python]
+    severity: ERROR
+    message: subprocess with shell=True on a non-literal command (command injection)
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.$F($CMD, ..., shell=True, ...)
+          - pattern: os.system($CMD)
+          - pattern: os.popen($CMD, ...)
+      - pattern-not: subprocess.$F("...", ...)
+      - pattern-not: os.system("...")
+      - pattern-not: os.popen("...", ...)
+  - id: py-eval-exec
+    languages: [python]
+    severity: ERROR
+    message: eval/exec on a value that is not a literal
+    patterns:
+      - pattern-either:
+          - pattern: eval($X)
+          - pattern: exec($X)
+      - pattern-not: eval("...")
+      - pattern-not: exec("...")
+  - id: py-unsafe-deserialization
+    languages: [python]
+    severity: ERROR
+    message: deserialization that can execute code (pickle, yaml.load without SafeLoader, marshal)
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: marshal.loads(...)
+      - patterns:
+          - pattern: yaml.load(...)
+          - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+          - pattern-not: yaml.load(..., Loader=SafeLoader, ...)
+  - id: py-sql-formatting
+    languages: [python]
+    severity: ERROR
+    message: SQL built with an f-string, % or + (SQL injection); pass parameters to execute()
+    pattern-either:
+      - pattern: $C.execute(f"...", ...)
+      - pattern: $C.execute("..." % $X, ...)
+      - pattern: $C.execute("..." + $X, ...)
+      - pattern: $C.execute("...".format(...), ...)
+  - id: py-tls-verification-off
+    languages: [python]
+    severity: ERROR
+    message: TLS certificate verification is switched off
+    pattern-either:
+      - pattern: requests.$M(..., verify=False, ...)
+      - pattern: httpx.$M(..., verify=False, ...)
+      - pattern: ssl._create_unverified_context(...)
+  - id: rust-tls-verification-off
+    languages: [rust]
+    severity: ERROR
+    message: TLS certificate or hostname verification is switched off
+    pattern-either:
+      - pattern: $B.danger_accept_invalid_certs(true)
+      - pattern: $B.danger_accept_invalid_hostnames(true)
+  - id: go-tls-verification-off
+    languages: [go]
+    severity: ERROR
+    message: TLS certificate verification is switched off
+    pattern: "tls.Config{..., InsecureSkipVerify: true, ...}"
+  - id: shell-pipe-to-shell
+    languages: [generic]
+    severity: WARNING
+    message: a script downloaded and run in one step (curl | sh); pin and verify it instead
+    paths:
+      include: ["*.sh", "*.bash", "Dockerfile", "*.Dockerfile", "Makefile", "*.yml", "*.yaml"]
+    pattern-regex: '(curl|wget)\s[^|\n]*\|\s*(sudo\s+)?(ba|z)?sh\b'
+  - id: gha-script-injection
+    languages: [generic]
+    severity: ERROR
+    message: untrusted event text is expanded straight into a workflow shell step (script injection); pass it through env
+    paths:
+      include: [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+    pattern-regex: '\$\{\{\s*github\.(event\.(issue|pull_request|comment|review|review_comment|discussion|head_commit|commits)[^}]*\.(title|body|message|name|label|ref|email)|head_ref)\s*\}\}'
+  - id: gha-pull-request-target-checkout
+    languages: [generic]
+    severity: ERROR
+    message: pull_request_target checks out the pull request's code and runs it with repository secrets
+    paths:
+      include: [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+    pattern-regex: 'ref:\s*\$\{\{\s*github\.event\.pull_request\.head\.(sha|ref)\s*\}\}'

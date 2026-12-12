@@ -57,7 +57,12 @@ fn entry_hash(seq: u64, ts: &str, actor: &str, event: &str, data: &Value, prev: 
 impl Store {
     /// `adbox_dir` is the project's `.adbox/` directory.
     pub fn open(adbox_dir: &Path) -> Result<Self> {
-        let state = adbox_dir.join("state");
+        Self::open_at(&adbox_dir.join("state"))
+    }
+
+    /// State in any directory (outside the project when agents run sandboxed).
+    pub fn open_at(state: &Path) -> Result<Self> {
+        let state = state.to_path_buf();
         fs::create_dir_all(state.join("evidence")).with_context(|| format!("create {}", state.display()))?;
         Ok(Self { state })
     }
@@ -188,6 +193,9 @@ impl Store {
 
     /// Append an event to the journal.
     pub fn audit(&self, actor: &str, event: &str, data: Value) -> Result<AuditEntry> {
+        // one writer at a time inside this process (panel, proxy and notifier threads share a store)
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let (seq, prev) = match self.last_entry()? {
             Some(e) => (e.seq + 1, e.hash),
             None => (1, GENESIS.to_string()),

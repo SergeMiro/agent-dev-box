@@ -6,6 +6,9 @@ use std::path::Path;
 pub struct ProjectCfg {
     /// Branch the change is measured against (test integrity). Default: origin/main, main, master.
     pub base: Option<String>,
+    /// Where findings and the journal live. Default `.adbox/state`. `adbox sandbox` needs it outside
+    /// the project, where a sandboxed agent cannot write: e.g. "~/.local/state/adbox/{id}".
+    pub state_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

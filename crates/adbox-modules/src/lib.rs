@@ -1,11 +1,14 @@
 //! Built-in modules. Each implements the four verbs of `adbox_core::Module`.
 
 pub mod access;
+pub mod agent_guard;
+pub mod ai_security;
 pub mod deep;
 pub mod install;
 pub mod pkgcheck;
 pub mod project;
 pub mod sarif;
+pub mod sast;
 pub mod secrets;
 pub mod supply_chain;
 pub mod task_contract;
@@ -21,6 +24,9 @@ pub fn builtin() -> Vec<Box<dyn Module>> {
         Box::new(verification::Verification),
         Box::new(task_contract::TaskContract),
         Box::new(access::Access),
+        Box::new(agent_guard::AgentGuard),
+        Box::new(sast::Sast),
+        Box::new(ai_security::AiSecurity),
     ]
 }
 

@@ -321,6 +321,24 @@ pub fn commands() -> Vec<CommandSpec> {
             h_module,
         ),
         c(
+            "kill",
+            "Kill switch: stop sandboxed agent sessions and everything they started; their proxy refuses from then on",
+            Low,
+            true,
+            false,
+            vec![a("session", Str, false, "session id (default: every live session of this project)")],
+            h_kill,
+        ),
+        c(
+            "sessions",
+            "Live sandbox sessions of this project: id, pid, command, grants",
+            Low,
+            true,
+            false,
+            vec![],
+            h_sessions,
+        ),
+        c(
             "run",
             "Run any agent-allowed command by name (keeps the MCP surface small)",
             Low,
@@ -361,7 +379,72 @@ pub fn input_schema(c: &CommandSpec) -> Value {
 }
 
 /// Run a command. Errors become `{ok: false, error}` with exit 2.
+/// Inside `adbox sandbox` the CLI, MCP server and hooks hold no state and no keys: they forward to the
+/// trusted adbox outside the sandbox (`ADBOX_REMOTE`, `ADBOX_TOKEN`), which runs the command.
+pub fn remote() -> Option<(String, String)> {
+    let url = std::env::var("ADBOX_REMOTE").ok().filter(|s| !s.is_empty())?;
+    Some((url, std::env::var("ADBOX_TOKEN").unwrap_or_default()))
+}
+
+/// POST a JSON body to the trusted side. Returns the HTTP status and the JSON answer.
+pub fn forward(path: &str, body: &Value) -> Result<(u16, Value)> {
+    let (url, token) = remote().context("ADBOX_REMOTE is not set")?;
+    let r = ureq::post(&format!("{}{path}", url.trim_end_matches('/')))
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .timeout(std::time::Duration::from_secs(6 * 3600))
+        .send_string(&body.to_string());
+    match r {
+        Ok(r) => Ok((r.status(), r.into_json().unwrap_or(Value::Null))),
+        Err(ureq::Error::Status(code, r)) => Ok((code, r.into_json().unwrap_or(Value::Null))),
+        Err(e) => bail!("the trusted adbox at {url} is unreachable: {e}"),
+    }
+}
+
+fn dispatch_remote(name: &str, args: &Map<String, Value>) -> Outcome {
+    let (name, args) = match (name, args.get("command").and_then(|v| v.as_str())) {
+        ("run", Some(inner)) => {
+            (inner.replace('-', "_"), args.get("args").and_then(|v| v.as_object()).cloned().unwrap_or_default())
+        }
+        _ => (name.to_string(), args.clone()),
+    };
+    match forward(&format!("/api/{name}"), &Value::Object(args)) {
+        Ok((_, v)) if v.get("exit_code").is_some() => Outcome::with(
+            v.get("result").cloned().unwrap_or(Value::Null),
+            v["exit_code"].as_i64().unwrap_or(exit::ERROR as i64) as i32,
+        ),
+        Ok((code, v)) => Outcome::with(
+            json!({"ok": false, "error": v.get("error").cloned().unwrap_or(json!(format!("HTTP {code}")))}),
+            exit::ERROR,
+        ),
+        Err(e) => Outcome::with(json!({"ok": false, "error": format!("{e:#}")}), exit::ERROR),
+    }
+}
+
+/// Paths given to a command that the trusted side runs for a remote caller must stay in the project
+/// (and out of `.adbox/`): otherwise the sandboxed agent could have adbox write `~/.bashrc` for it.
+fn project_path(c: &Call, root: &Path, p: &str, must_exist: bool) -> Result<PathBuf> {
+    let path = PathBuf::from(p);
+    let path = if path.is_absolute() { path } else { root.join(path) };
+    if c.via != Via::Http {
+        return Ok(path);
+    }
+    let probe = if must_exist { path.clone() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() };
+    let real = std::fs::canonicalize(&probe).with_context(|| format!("no such path {}", probe.display()))?;
+    let root = std::fs::canonicalize(root)?;
+    if !real.starts_with(&root) || real.starts_with(root.join(crate::engine::DIR)) {
+        bail!("{} is outside the project (or inside .adbox/): refused for a remote caller", path.display());
+    }
+    if !must_exist && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("{} is a symlink: refused for a remote caller", path.display());
+    }
+    Ok(if must_exist { real } else { real.join(path.file_name().unwrap_or_default()) })
+}
+
 pub fn dispatch(name: &str, root: &Path, args: &Map<String, Value>, via: Via) -> Outcome {
+    if via != Via::Http && remote().is_some() {
+        return dispatch_remote(name, args);
+    }
     let res = (|| -> Result<Outcome> {
         let spec = find(name).with_context(|| format!("unknown command {name}"))?;
         if !spec.agent && (via != Via::Cli || agent_env().is_some()) {
@@ -693,8 +776,7 @@ fn h_approvals_check(c: &Call) -> Result<Outcome> {
 
 fn h_import(c: &Call) -> Result<Outcome> {
     let e = engine(c)?;
-    let file = PathBuf::from(s(c, "file").unwrap());
-    let file = if file.is_absolute() { file } else { c.root.join(file) };
+    let file = project_path(c, &e.root, s(c, "file").unwrap(), true)?;
     let sarif: Value =
         serde_json::from_str(&std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?)?;
     let mut out = vec![];
@@ -818,13 +900,8 @@ fn h_task_start(c: &Call) -> Result<Outcome> {
             exit::HUMAN,
         ));
     }
-    let base = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(&e.root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    let base = adbox_runner::git(&e.root, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string())
         .context("task-start needs a git repository with a commit")?;
     let state = json!({"id": id, "base": base, "started_at": adbox_core::now()});
     e.store.write_json("task.json", &state)?;
@@ -869,10 +946,9 @@ fn h_task_status(c: &Call) -> Result<Outcome> {
 fn h_sbom(c: &Call) -> Result<Outcome> {
     let e = engine(c)?;
     let format = s(c, "format").unwrap_or("cyclonedx");
-    let doc = adbox_modules::supply_chain::sbom(&e.ctx("supply-chain"), format)?;
     let default = if format.starts_with("spdx") { "sbom.spdx.json" } else { "sbom.cdx.json" };
-    let out = PathBuf::from(s(c, "out").unwrap_or(default));
-    let out = if out.is_absolute() { out } else { e.root.join(out) };
+    let out = project_path(c, &e.root, s(c, "out").unwrap_or(default), false)?;
+    let doc = adbox_modules::supply_chain::sbom(&e.ctx("supply-chain"), format)?;
     std::fs::write(&out, serde_json::to_string_pretty(&doc)? + "\n")?;
     let components =
         doc.get("components").or_else(|| doc.get("packages")).and_then(|v| v.as_array()).map_or(0, |a| a.len());
@@ -938,6 +1014,18 @@ fn h_run(c: &Call) -> Result<Outcome> {
         Some(_) => bail!("args must be an object"),
     };
     Ok(dispatch(spec.name, c.root, &args, Via::Run))
+}
+
+fn h_kill(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let killed = adbox_sandbox::kill(e.store.state_dir(), s(c, "session"))?;
+    e.audit("sandbox.killed", json!({"sessions": killed, "via": format!("{:?}", c.via)}));
+    Ok(Outcome::ok(json!({"killed": killed})))
+}
+
+fn h_sessions(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    Ok(Outcome::ok(json!({"sessions": adbox_sandbox::sessions(e.store.state_dir())})))
 }
 
 #[cfg(test)]

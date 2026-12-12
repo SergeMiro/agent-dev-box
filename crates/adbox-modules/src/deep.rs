@@ -10,20 +10,17 @@
 
 use crate::verification::{parse_diff, MODULE};
 use adbox_core::*;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 const CODE_EXT: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "py", "rs", "go"];
 const SKIP_DIRS: &[&str] = &["node_modules/", "target/", ".adbox/", "dist/", "build/", "__pycache__/", ".venv/"];
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").args(args).current_dir(root).output().context("run git")?;
-    anyhow::ensure!(out.status.success(), "git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    adbox_runner::git(root, args)
 }
 
 pub fn is_source(path: &str) -> bool {
@@ -203,7 +200,7 @@ pub fn coverage_findings(ctx: &Ctx, base: &str, min: u64) -> Result<Vec<Finding>
     if cmds.is_empty() {
         return Ok(vec![unavailable("diff-coverage", "no coverage command for this stack".into())]);
     }
-    let lcov_path = ctx.evidence_dir.join(format!("lcov-{}.info", now().replace(':', "")));
+    let lcov_path = adbox_runner::scratch_or(&ctx.evidence_dir).join(format!("lcov-{}.info", now().replace(':', "")));
     let mut log = String::new();
     for c in &cmds {
         let argv: Vec<String> = c.iter().map(|a| a.replace("{lcov}", &lcov_path.display().to_string())).collect();

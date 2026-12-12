@@ -40,6 +40,18 @@ mode = "ask"           # no command checks it: a human confirms
 mode = "enforce"       # RoleGraph findings are reproduced requests, not guesses
 min_severity = "medium"
 
+[rules.agent-guard]
+mode = "enforce"       # a sandbox escape or a missing sandbox blocks
+min_severity = "high"
+
+[rules.sast]
+mode = "shadow"        # new static rules report first; enforce them one by one
+min_severity = "medium"
+
+[rules.ai-security]
+mode = "enforce"       # a completed attack chain blocks; alerts are reported
+min_severity = "high"
+
 # Who may do what. Anything not listed: risk class decides (high = human).
 [actions]
 "pr.create" = "agent"
@@ -80,6 +92,8 @@ fn config(root: &Path) -> String {
 
 [modules]
 enabled = ["supply-chain", "secrets", "verification", "task-contract", "access"]
+# Phase 3 modules, off until set up: "agent-guard" (needs state_dir outside the project),
+# "sast" (needs opengrep pinned), "ai-security" (needs ShieldTrail events).
 
 [agent]
 # Headless agent for fixes without a deterministic plan. The task prompt is the last argument.
@@ -94,6 +108,19 @@ exclude = []               # directories osv-scanner skips
 
 [secrets]
 history = false            # true: also scan git history
+
+# `adbox sandbox -- <agent>` (Linux, Landlock). Defaults shown; see docs/SANDBOX.md.
+# [sandbox]
+# read = ["~/.cargo/bin", "~/.cargo/registry", "~/.rustup", "~/.nvm", "~/.local/bin"]
+# write = []                # package caches the agent may fill, e.g. "~/.npm"
+# allow = ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "index.crates.io", "static.crates.io"]
+# local_ports = []          # loopback services the agent may reach (a dev database)
+# [[sandbox.broker]]        # the agent gets a placeholder key and a URL to this broker
+# name = "anthropic"
+# upstream = "https://api.anthropic.com"
+# header = "x-api-key"
+# env = "ANTHROPIC_API_KEY"
+# base_url_env = "ANTHROPIC_BASE_URL"
 "#,
         stacks = if pm.stacks.is_empty() { "none".into() } else { pm.stacks.join(", ") },
     )

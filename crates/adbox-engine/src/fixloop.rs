@@ -24,20 +24,13 @@ pub struct FixOpts {
 const ARTEFACTS: &[&str] = &["node_modules/", "target/", "__pycache__/", ".venv/", ".pytest_cache/", ".adbox/"];
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").args(args).current_dir(root).output().context("run git")?;
-    if !out.status.success() {
-        bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(adbox_runner::git(root, args)?.trim().to_string())
 }
 
 /// Changed paths (tracked modifications and untracked files), minus artefacts.
 fn changed(root: &Path) -> Result<Vec<String>> {
     // not `git()`: it trims, and the leading space of " M path" is part of the format
-    let out =
-        Command::new("git").args(["status", "--porcelain", "--untracked-files=all"]).current_dir(root).output()?;
-    anyhow::ensure!(out.status.success(), "git status failed");
-    let s = String::from_utf8_lossy(&out.stdout);
+    let s = adbox_runner::git(root, &["status", "--porcelain", "--untracked-files=all"])?;
     Ok(s.lines()
         .filter(|l| l.len() > 3)
         .map(|l| {
@@ -297,7 +290,15 @@ pub fn fix(e: &Engine, id: &str, o: &FixOpts) -> Result<(Value, i32)> {
 }
 
 fn open_pr(root: &Path, branch: &str, base: &str, plan: &FixPlan, title: &str, detail: &Value) -> Result<String> {
-    git(root, &["push", "-q", "-u", "origin", branch])?;
+    // Pushing needs the user's credentials, and repository config the agent may have written
+    // (credential helpers, ssh commands, ext:: transports) would run with them. Inside a sandbox
+    // session the branch is left for a human to push.
+    anyhow::ensure!(
+        !adbox_runner::jailed(),
+        "inside a sandbox session the fix stays on {branch}; push it from outside: git push -u origin {branch}"
+    );
+    let out = Command::new("git").args(["push", "-q", "-u", "origin", branch]).current_dir(root).output()?;
+    anyhow::ensure!(out.status.success(), "git push: {}", String::from_utf8_lossy(&out.stderr).trim());
     let body = format!(
         "Opened by `adbox fix`.\n\n**Finding:** {title}\n**Plan:** {}\n**Mode:** {}\n**Files:** {}\n**Tests:** {}\n**Verify:** {}\n\nMerging is a human decision.",
         plan.summary,

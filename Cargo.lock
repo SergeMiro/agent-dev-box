@@ -9,9 +9,12 @@ dependencies = [
  "adbox-engine",
  "adbox-mcp",
  "adbox-modules",
+ "adbox-runner",
+ "adbox-sandbox",
  "adbox-web",
  "anyhow",
  "clap",
+ "libc",
  "serde_json",
 ]
 
@@ -35,6 +38,7 @@ dependencies = [
  "adbox-modules",
  "adbox-policy",
  "adbox-runner",
+ "adbox-sandbox",
  "adbox-store",
  "anyhow",
  "ed25519-dalek",
@@ -46,6 +50,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "toml",
+ "ureq",
 ]
 
 [[package]]
@@ -64,6 +69,7 @@ version = "0.1.0"
 dependencies = [
  "adbox-core",
  "adbox-runner",
+ "adbox-sandbox",
  "anyhow",
  "regex",
  "serde",
@@ -97,6 +103,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "adbox-sandbox"
+version = "0.1.0"
+dependencies = [
+ "adbox-runner",
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "adbox-store"
 version = "0.1.0"
 dependencies = [
@@ -112,6 +131,7 @@ name = "adbox-web"
 version = "0.1.0"
 dependencies = [
  "adbox-engine",
+ "adbox-modules",
  "anyhow",
  "getrandom 0.2.17",
  "hex",

@@ -8,6 +8,8 @@ use serde_json::{json, Map, Value};
 use std::io::Read;
 use std::path::PathBuf;
 
+mod sandbox;
+
 fn cli() -> Command {
     let mut app = Command::new("adbox")
         .version(env!("CARGO_PKG_VERSION"))
@@ -37,6 +39,19 @@ fn cli() -> Command {
             .subcommand(Command::new("stop").about("re-run fast checks and the gate before the agent may stop")),
     )
     .subcommand(Command::new("mcp").about("MCP server on stdio"))
+    .subcommand(
+        Command::new("sandbox")
+            .about("Run a coding agent confined (Landlock, seccomp, egress proxy, secret broker); adbox stays outside")
+            .arg(
+                Arg::new("command")
+                    .num_args(1..)
+                    .trailing_var_arg(true)
+                    .allow_hyphen_values(true)
+                    .required(true)
+                    .help("agent command after --, e.g. -- claude"),
+            ),
+    )
+    .subcommand(Command::new("sandbox-probe").hide(true).about("escape probes, run inside the sandbox by agent-guard"))
     .subcommand(
         Command::new("serve").about("Web panel and HTTP API on 127.0.0.1 (prints the URL with a one-time token)").arg(
             Arg::new("port")
@@ -93,6 +108,9 @@ fn hook(kind: &str, default_root: PathBuf) -> i32 {
     let mut buf = String::new();
     let _ = std::io::stdin().read_to_string(&mut buf);
     let input: Value = serde_json::from_str(&buf).unwrap_or(Value::Null);
+    if adbox_engine::registry::remote().is_some() {
+        return sandbox::hook_remote(kind, &input);
+    }
     let start = input.get("cwd").and_then(|c| c.as_str()).map(PathBuf::from).unwrap_or(default_root);
     let Some(root) = Engine::find_root(&start) else { return 0 };
     let e = match Engine::open(&root) {
@@ -127,6 +145,20 @@ fn main() {
                 2
             }
         },
+        Some(("sandbox", sub)) => {
+            let argv: Vec<String> = sub.get_many::<String>("command").into_iter().flatten().cloned().collect();
+            match sandbox::run(&root, &argv) {
+                Ok(c) => c,
+                Err(e) => {
+                    print(&json!({"ok": false, "error": format!("{e:#}")}));
+                    2
+                }
+            }
+        }
+        Some(("sandbox-probe", _)) => {
+            print(&adbox_sandbox::probe::run_inside());
+            0
+        }
         Some(("serve", sub)) => match adbox_web::serve(&root, *sub.get_one::<u16>("port").unwrap_or(&7878)) {
             Ok(()) => 0,
             Err(e) => {

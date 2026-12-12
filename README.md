@@ -41,7 +41,7 @@ adbox serve                    # web panel on 127.0.0.1, prints the URL with a o
 10. **The platform is a target too.** Pinned tools, a scrubbed environment for them,
     a hash-chained journal, its own CI goes through its own gate.
 
-## What works today (phases 0, 1 and 2)
+## What works today (phases 0 to 3)
 
 | Part | Status |
 |---|---|
@@ -68,8 +68,14 @@ adbox serve                    # web panel on 127.0.0.1, prints the URL with a o
 | SARIF import from any scanner (Opengrep, CodeQL, zizmor, Trivy...) | done |
 | Web panel and HTTP API on 127.0.0.1 (token, Host/Origin checks, strict CSP; never approves) | done |
 | Modules switched on and off one by one (`adbox module`, or the panel) | done |
+| **Sandbox:** `adbox sandbox -- <agent>`: Landlock files, seccomp network with an outside supervisor, adbox stays outside ([docs/SANDBOX.md](docs/SANDBOX.md)) | done (Linux x86_64) |
+| **Egress proxy and secret broker:** allow-list, no DNS rebinding, placeholder keys, DLP, every refusal journalled | done |
+| **Kill switch:** `adbox kill` stops a session and every process it started | done |
+| **Agent Guard:** red-team escape probes inside the sandbox on every scan | done |
+| **SAST:** opengrep, pinned, no network, bundled rules plus signed project rules, shadow by default | done |
+| **AI Security:** ShieldTrail adapter (completed attack chains, alerts, policy regressions on replay) | done |
 | Codex and OpenCode adapters | next |
-| Sandbox (Landlock/seccomp/Seatbelt), egress proxy, secret broker | phase 3 |
+| macOS sandbox (Seatbelt) | later |
 | Cedar policies, WASM module host | later |
 
 The full plan and its phases are in [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -120,6 +126,16 @@ without a journalled check, or one the journal opened that disappeared from the 
 rewritten journal breaks the chain and hands the gate to a human. `adbox gate --recheck` re-runs
 every module and restores lost findings from the journal; CI starts from an empty state anyway.
 `tests/e2e/stage2-verification.sh` section 2.1 tries each of these as an agent would.
+
+## The exit criterion of phase 3
+
+*A reproduced attack through issue text does not exfiltrate secrets.* `adbox sandbox -- <agent>`
+runs the agent under Landlock and a seccomp filter whose `connect`/`bind` are performed by a
+supervisor outside the sandbox; the only way out is an allow-listing proxy, API keys live in a
+broker, and adbox itself (state, journal, key) stays outside, reached over a token-protected local API.
+`tests/e2e/stage3-protection.sh` makes a naive agent obey an attacker's issue on a machine full of
+canary secrets with an attacker server listening: nothing arrives, the agent never sees a secret,
+every attempt is journalled. How it works and what it does not cover: [docs/SANDBOX.md](docs/SANDBOX.md).
 
 ## Task contracts
 
@@ -179,8 +195,9 @@ runs the fix loop in a branch and switches modules. It never approves: `approve`
 | `adbox-core` | `Finding`, `Evidence`, `FixPlan`, module contract, exit codes |
 | `adbox-store` | findings state and the hash-chained journal |
 | `adbox-policy` | modes, risk classes, waivers |
-| `adbox-runner` | pinned external tools, scrubbed environment |
-| `adbox-modules` | supply-chain, secrets, verification, SARIF import, package check, project model |
+| `adbox-runner` | pinned external tools, scrubbed environment, the jail hook, hardened git |
+| `adbox-sandbox` | Landlock, seccomp with the connect supervisor, egress proxy, secret broker, probes, kill switch |
+| `adbox-modules` | supply-chain, secrets, verification, task-contract, access, agent-guard, sast, ai-security, SARIF import, package check |
 | `adbox-engine` | gate, approvals, fix loop, hooks, command registry |
 | `adbox-mcp` | MCP server generated from the registry |
 | `adbox-web` | web panel and HTTP API generated from the registry |
@@ -194,7 +211,10 @@ bash tests/e2e/stage0-core.sh       # phase 0 exit criterion and core guarantees
 bash tests/e2e/stage1-mvp.sh        # the seven MVP acceptance criteria and the panel, real tools and network
 bash tests/e2e/modules.sh           # every module alone, then switched on and off in combinations
 bash tests/e2e/stage2-verification.sh   # phase 2: exit criterion, contracts, coverage, mutation, RoleGraph
+bash tests/e2e/stage3-protection.sh     # phase 3: the attack through issue text, kill switch, probes, SAST, ShieldTrail
 ```
+
+`cargo test -p adbox-sandbox` also runs the jail against the real kernel (files, network, the proxy).
 
 Stage 1 builds vulnerable Node, Rust and Python projects on the fly (no vulnerable lockfile is
 committed here), runs the real engines, and stubs only `gh` so no real pull request is opened.
@@ -203,14 +223,17 @@ committed here), runs the real engines, and stubs only `gh` so no real pull requ
 
 * The "is this an agent?" check before `approve` is a speed bump, not a wall. The walls are the
   key living outside the repository, the approver list under review, and CI re-checking the
-  signatures. Phase 3 adds the sandbox that keeps the agent away from the key.
+  signatures. Under `adbox sandbox` the agent cannot read the key at all.
 * The `.adbox/` write guard in the PreToolUse hook is pattern-based. It stops the common paths
-  (editor tools, redirects, `sed -i`, scripts); a determined agent can find others until the sandbox lands.
-  Tampering still cannot make the gate pass: unsigned changes push it to exit 3.
+  (editor tools, redirects, `sed -i`, scripts); a determined agent can find others (`.adbox/` is in
+  the project, which the agent writes even in the sandbox). Tampering still cannot make the gate
+  pass: unsigned changes push it to exit 3.
 * Package checks fail closed: offline, installs are blocked.
 * The journal's hash chain has no secret: an agent that rewrites the journal *and* recomputes every
   hash defeats the local comparison. `gate --recheck` and CI (which starts from an empty state)
-  do not depend on it; the phase 3 sandbox keeps the agent away from `.adbox/state`.
+  do not depend on it; under `adbox sandbox` the state lives outside the agent's reach.
+* The sandbox's own limits (secrets inside the project, uploads to allow-listed hosts, signals
+  before Linux 6.12) are listed in [docs/SANDBOX.md](docs/SANDBOX.md#residual-risks-not-solved-stated).
 * Mutation operators are textual (one per changed line). They catch untested guards and comparisons,
   not every semantic gap; `cargo-mutants`, Stryker or mutmut can be added through SARIF.
 

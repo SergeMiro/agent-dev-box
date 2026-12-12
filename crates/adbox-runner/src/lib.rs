@@ -140,57 +140,70 @@ impl Runner {
 impl ToolRunner for Runner {
     fn run(&self, tool: &str, args: &[String], cwd: &Path) -> Result<ToolOutput> {
         let bin = self.resolve(tool)?;
-        let out = Command::new(&bin)
-            .args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(safe_env())
-            .output()
-            .with_context(|| format!("spawn {}", bin.display()))?;
-        Ok(ToolOutput {
-            status: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        let mut cmd = Command::new(&bin);
+        cmd.args(args).current_dir(cwd).env_clear().envs(safe_env());
+        // engines run without network unless they need it (rule 3 of engine integration)
+        let net = if NETWORKED_TOOLS.contains(&tool) { Net::Tools } else { Net::None };
+        exec(&mut cmd, net, std::time::Duration::from_secs(1800))
     }
 }
 
-/// Run a project command (package manager, test runner) with the user's environment minus
-/// anything that looks like a credential.
-pub fn run_project(argv: &[String], cwd: &Path) -> Result<ToolOutput> {
-    let (prog, rest) = argv.split_first().context("empty command")?;
-    let mut cmd = Command::new(prog);
-    cmd.args(rest).current_dir(cwd);
-    for (k, _) in std::env::vars() {
-        if looks_secret(&k) {
-            cmd.env_remove(k);
-        }
-    }
-    let out = cmd.output().with_context(|| format!("spawn {prog}"))?;
-    Ok(ToolOutput {
-        status: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+/// Engines that need the network (vulnerability databases). The rest run with none.
+pub const NETWORKED_TOOLS: &[&str] = &["osv-scanner"];
+
+/// Network a jailed process gets: none, the engines' egress allow-list, or the agent's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Net {
+    None,
+    Tools,
+    Agent,
 }
 
-/// `run_project` with a deadline. The command runs in its own process group and the whole group is
-/// killed when time runs out (a mutant can turn a loop infinite; `npm test` spawns children).
-/// A timed-out run reports status 124, like coreutils `timeout`.
-pub fn run_project_timeout(argv: &[String], cwd: &Path, timeout: std::time::Duration) -> Result<ToolOutput> {
+/// A sandbox for processes adbox starts. Set once per process by `adbox sandbox`; from then on
+/// project commands, engines and git run inside it, so code an agent wrote never runs unconfined,
+/// not even when the trusted side runs the tests.
+pub trait Jail: Send + Sync {
+    fn spawn(&self, cmd: &mut Command, net: Net) -> Result<std::process::Child>;
+    /// A directory both sides can use to hand files to a jailed tool (rules in, reports out).
+    fn scratch(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
+static JAIL: std::sync::OnceLock<Box<dyn Jail>> = std::sync::OnceLock::new();
+
+pub fn set_jail(j: Box<dyn Jail>) -> bool {
+    JAIL.set(j).is_ok()
+}
+
+pub fn jailed() -> bool {
+    JAIL.get().is_some()
+}
+
+/// Where to put a file a tool reads or writes: the jail's scratch directory inside a sandbox session
+/// (adbox's own state is out of the jail's reach), else `fallback`.
+pub fn scratch_or(fallback: &Path) -> PathBuf {
+    JAIL.get().and_then(|j| j.scratch()).unwrap_or_else(|| fallback.to_path_buf())
+}
+
+pub fn spawn(cmd: &mut Command, net: Net) -> Result<std::process::Child> {
+    match JAIL.get() {
+        Some(j) => j.spawn(cmd, net),
+        None => cmd.spawn().context("spawn"),
+    }
+}
+
+/// Run to completion with a deadline, output captured. The command runs in its own process group and
+/// the whole group is killed when time runs out (a mutant can turn a loop infinite; `npm test`
+/// spawns children). A timed-out run reports status 124, like coreutils `timeout`.
+pub fn exec(cmd: &mut Command, net: Net, timeout: std::time::Duration) -> Result<ToolOutput> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
-    let (prog, rest) = argv.split_first().context("empty command")?;
-    let mut cmd = Command::new(prog);
-    cmd.args(rest).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.process_group(0);
-    for (k, _) in std::env::vars() {
-        if looks_secret(&k) {
-            cmd.env_remove(k);
-        }
-    }
-    let mut child = cmd.spawn().with_context(|| format!("spawn {prog}"))?;
+    let prog = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = spawn(cmd, net).with_context(|| format!("spawn {prog}"))?;
     let mut so = child.stdout.take().context("stdout")?;
     let mut se = child.stderr.take().context("stderr")?;
     let to = std::thread::spawn(move || {
@@ -216,7 +229,7 @@ pub fn run_project_timeout(argv: &[String], cwd: &Path, timeout: std::time::Dura
             let _ = child.wait();
             break 124;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(20));
     };
     let stdout = String::from_utf8_lossy(&to.join().unwrap_or_default()).into_owned();
     let mut stderr = String::from_utf8_lossy(&te.join().unwrap_or_default()).into_owned();
@@ -224,6 +237,60 @@ pub fn run_project_timeout(argv: &[String], cwd: &Path, timeout: std::time::Dura
         stderr.push_str(&format!("\nadbox: killed after {}s", timeout.as_secs()));
     }
     Ok(ToolOutput { status, stdout, stderr })
+}
+
+fn project_command(argv: &[String], cwd: &Path) -> Result<Command> {
+    let (prog, rest) = argv.split_first().context("empty command")?;
+    let mut cmd = Command::new(prog);
+    cmd.args(rest).current_dir(cwd);
+    for (k, _) in std::env::vars() {
+        if looks_secret(&k) {
+            cmd.env_remove(k);
+        }
+    }
+    Ok(cmd)
+}
+
+/// Run a project command (package manager, test runner) with the user's environment minus
+/// anything that looks like a credential.
+pub fn run_project(argv: &[String], cwd: &Path) -> Result<ToolOutput> {
+    run_project_timeout(argv, cwd, std::time::Duration::from_secs(6 * 3600))
+}
+
+/// `run_project` with a deadline.
+pub fn run_project_timeout(argv: &[String], cwd: &Path, timeout: std::time::Duration) -> Result<ToolOutput> {
+    exec(&mut project_command(argv, cwd)?, Net::Agent, timeout)
+}
+
+/// git, hardened: repository config cannot make it run programs (fsmonitor, hooks, external diff,
+/// textconv), and inside a sandbox session it runs jailed like any other process.
+pub fn git_out(root: &Path, args: &[&str], net: Net) -> Result<ToolOutput> {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]);
+    // external diff drivers and textconv filters are programs named by repository config
+    match args.split_first() {
+        Some((sub, rest)) if ["diff", "log", "show"].contains(sub) => {
+            cmd.arg(sub).args(["--no-ext-diff", "--no-textconv"]).args(rest)
+        }
+        _ => cmd.args(args),
+    }
+    .current_dir(root)
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env_remove("GIT_EXTERNAL_DIFF");
+    for (k, _) in std::env::vars() {
+        if looks_secret(&k) {
+            cmd.env_remove(k);
+        }
+    }
+    exec(&mut cmd, net, std::time::Duration::from_secs(600))
+}
+
+pub fn git(root: &Path, args: &[&str]) -> Result<String> {
+    let out = git_out(root, args, Net::None)?;
+    if out.status != 0 {
+        bail!("git {}: {}", args.join(" "), out.stderr.trim());
+    }
+    Ok(out.stdout)
 }
 
 #[cfg(test)]
@@ -275,6 +342,34 @@ mod tests {
         assert!(r.resolve("sh").is_err());
         let r = Runner::new(ToolsLock::default(), false);
         assert!(r.resolve("sh").is_ok());
+    }
+
+    #[test]
+    fn repository_config_cannot_make_git_run_programs() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let pwned = r.join("pwned");
+        let evil = script(r, "evil.sh", &format!("touch {}", pwned.display()));
+        let g = |a: &[&str]| Command::new("git").args(a).current_dir(r).output().unwrap();
+        g(&["init", "-q"]);
+        std::fs::write(r.join("a.txt"), "one\n").unwrap();
+        std::fs::write(r.join(".gitattributes"), "*.txt diff=evil\n").unwrap();
+        g(&["add", "."]);
+        g(&["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "x"]);
+        std::fs::write(r.join("a.txt"), "two\n").unwrap();
+        for (k, v) in [
+            ("core.fsmonitor", evil.display().to_string()),
+            ("diff.external", evil.display().to_string()),
+            ("diff.evil.textconv", evil.display().to_string()),
+            ("core.hooksPath", r.display().to_string()),
+        ] {
+            g(&["config", k, &v]);
+        }
+        let diff = git(r, &["diff", "HEAD"]).unwrap();
+        assert!(diff.contains("+two"), "a normal diff: {diff}");
+        git(r, &["status", "--porcelain"]).unwrap();
+        git(r, &["log", "-p", "-1"]).unwrap();
+        assert!(!pwned.exists(), "no program from repository config ran");
     }
 
     #[test]

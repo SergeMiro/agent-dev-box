@@ -72,7 +72,7 @@ impl Module for Secrets {
         let tool = engine(ctx, |t| ctx.runner.run(t, &["version".to_string()], ctx.root).is_ok())
             .ok_or_else(|| anyhow::anyhow!("no secrets engine: install betterleaks or gitleaks and pin it"))?;
         let history = ctx.cfg_bool("history", false);
-        let report = ctx.evidence_dir.join(format!(".secrets-{}.json", std::process::id()));
+        let report = adbox_runner::scratch_or(&ctx.evidence_dir).join(format!(".secrets-{}.json", std::process::id()));
         let mut args: Vec<String> = vec![if history { "git".into() } else { "dir".into() }, ".".into()];
         for a in ["--report-format", "json", "--report-path"] {
             args.push(a.into());

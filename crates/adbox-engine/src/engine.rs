@@ -35,6 +35,37 @@ pub fn actor() -> String {
     }
 }
 
+/// Short stable id of a project: the first 12 hex of sha256 of its canonical path.
+pub fn project_id(root: &Path) -> String {
+    let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("project");
+    format!("{name}-{}", &adbox_core::sha256_hex(root.display().to_string().as_bytes())[..12])
+}
+
+/// `ADBOX_STATE_DIR`, else `[project] state_dir` (`~` and `{id}` expanded), else `.adbox/state`.
+pub fn state_dir(root: &Path, dir: &Path, config: &Config) -> PathBuf {
+    let expand = |s: &str| {
+        let s = s.replace("{id}", &project_id(root));
+        match (s.strip_prefix("~/"), std::env::var_os("HOME")) {
+            (Some(rest), Some(h)) => PathBuf::from(h).join(rest),
+            _ => PathBuf::from(s),
+        }
+    };
+    if let Some(d) = std::env::var_os("ADBOX_STATE_DIR").filter(|d| !d.is_empty()) {
+        return expand(&d.to_string_lossy());
+    }
+    match &config.project.state_dir {
+        Some(s) => {
+            let p = expand(s);
+            if p.is_absolute() {
+                p
+            } else {
+                root.join(p)
+            }
+        }
+        None => dir.join("state"),
+    }
+}
+
 pub struct Engine {
     pub root: PathBuf,
     pub dir: PathBuf,
@@ -63,7 +94,7 @@ impl Engine {
         let config = Config::load(&dir.join("config.toml"))?;
         let policy = Policy::load(&dir.join("policy.toml"))?;
         let waivers = Waivers::load(&dir.join("waivers.toml"))?;
-        let store = Store::open(&dir)?;
+        let store = Store::open_at(&state_dir(&root, &dir, &config))?;
         let runner = Runner::new(ToolsLock::load(&dir.join("tools.lock"))?, config.runner.require_pins);
         let project = project::detect(&root);
         Ok(Self {
@@ -136,6 +167,13 @@ impl Engine {
             }
             if let Some(t) = self.test_command() {
                 cfg["test_command"] = json!(t);
+            }
+        }
+        if module == "agent-guard" {
+            cfg["sandbox"] = self.config.section("sandbox");
+            cfg["state_dir"] = json!(self.store.state_dir().display().to_string());
+            if let Some(k) = crate::approvals::key_path().parent() {
+                cfg["key_dir"] = json!(k.display().to_string());
             }
         }
         if module == "task-contract" {

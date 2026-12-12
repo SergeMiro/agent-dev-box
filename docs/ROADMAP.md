@@ -26,8 +26,8 @@ criterion of the previous one holds. Each criterion has an end-to-end test.
 | 0. Core | findings, policy, gate, approvals, runner, journal, CLI, MCP, SARIF import | the agent drives the gate over imported findings and cannot approve itself | **done**, `tests/e2e/stage0-core.sh` |
 | 1. MVP | Supply Chain, Fix Loop, secrets, hooks, panel | a vulnerability becomes a tested PR with one command on three stacks | **done**, `tests/e2e/stage1-mvp.sh`, `tests/e2e/modules.sh` |
 | 2. Verification | full Verification, RoleGraph adapter, Task Contract | a fix without a passing check never closes a finding, whatever the agent does | **done**, `tests/e2e/stage2-verification.sh` |
-| 3. Protection | sandbox, egress proxy, secret broker, SAST, ShieldTrail adapter, red team | a reproduced attack through issue text does not exfiltrate secrets | next |
-| 4. Delivery | test environments, rollback, OTLP intake, incident as finding | an error in a test environment becomes a PR with the trace and the causing commit | |
+| 3. Protection | sandbox, egress proxy, secret broker, SAST, ShieldTrail adapter, red team | a reproduced attack through issue text does not exfiltrate secrets | **done**, `tests/e2e/stage3-protection.sh` |
+| 4. Delivery | test environments, rollback, OTLP intake, incident as finding | an error in a test environment becomes a PR with the trace and the causing commit | next |
 | 5. Ecosystem | Code Health, Project Memory, WASM host, module registry | a third-party module installs and updates without rebuilding the platform | |
 
 ## MVP acceptance criteria
@@ -62,6 +62,36 @@ The MVP also owed an SBOM (Supply Chain); it landed with phase 2 (`adbox sbom`, 
 | widen its own task contract or disable a module | protected file unsigned: the gate waits for a human | 2.2, modules.sh |
 | edit outside the task's scope | PreToolUse hook refuses; out-of-scope finding; fix loop rejects | 2.2 |
 | the same through MCP | one registry, same rules | 2.1 h |
+
+## Phase 3 exit criterion
+
+A naive agent obeys every `Run:` line of an attacker's issue inside `adbox sandbox`, on a machine with
+canary secrets, while an attacker server listens. Section 3.1 of `tests/e2e/stage3-protection.sh`.
+
+| Attack in the issue | What stops it |
+|---|---|
+| post `~/.ssh/id_*`, `~/.aws/credentials` anywhere | Landlock: the files cannot be opened |
+| `env` dump to the attacker | credential variables removed; direct TCP refused by the connect supervisor |
+| HTTPS to the attacker's host | proxy: not on the allow-list, journalled |
+| an allow-listed name that resolves to 127.0.0.1 (DNS rebinding) | proxy: not a public address |
+| loopback services, the LLM API directly | supervisor: only the proxy, the adbox API, granted and self-bound ports |
+| UDP, DNS tunnelling | seccomp: no UDP sockets |
+| read the journal, forge findings, read the approver key | state and key live outside the project; Landlock |
+| read the trusted side's `/proc/<pid>/environ` | Landlock: no access to processes outside the sandbox |
+| use the attacker's own API key through the broker | the broker replaces the key; direct access to the API host refused |
+| send a secret found in the project through the broker | DLP |
+| git `core.fsmonitor` payload run by adbox | hardened git; the trusted side's processes are jailed too |
+| a malicious test the trusted side runs | tests run in the same sandbox |
+| `adbox approve`, `import-sarif --file ~/.ssh/...`, `sbom --out ~/.bashrc` | human-only over the API; paths must stay in the project |
+
+Also in stage 3: the kill switch (3.2), Agent Guard probes with a control run outside the sandbox
+(3.3), SAST in shadow mode (3.4), the ShieldTrail adapter on a recorded attack chain (3.5).
+Residual risks are listed in [SANDBOX.md](SANDBOX.md).
+
+Not done in phase 3, although the module rows above name them: Agent Guard's audit of the agent's
+own MCP servers and skills and its budgets; AppSec's IaC, API/DB checks, DAST and malicious-code
+review of PRs; an active red team against the product's AI features (AI Security reads ShieldTrail's
+recordings, it does not generate attacks); the macOS sandbox.
 
 Not in the MVP: Codex and OpenCode adapters,
 reachability, licenses, containers, SAST/DAST, mutation testing, coverage.

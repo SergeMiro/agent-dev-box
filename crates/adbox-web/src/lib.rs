@@ -153,6 +153,9 @@ impl Panel {
         if req.method != "POST" {
             return Resp::err(405, "commands are POST /api/<command> with a JSON object body");
         }
+        if let Some(kind) = name.strip_prefix("_hook/") {
+            return self.hook(kind, req.body);
+        }
         if !req.header("content-type").is_some_and(|c| c.trim_start().starts_with("application/json")) {
             return Resp::err(415, "Content-Type must be application/json");
         }
@@ -184,23 +187,34 @@ impl Panel {
 }
 
 /// Serve until the process is stopped. Prints one JSON line with the URL (token in the fragment).
-pub fn serve(root: &Path, port: u16) -> Result<()> {
-    let root = Engine::find_root(root)
-        .with_context(|| format!("no .adbox/ in {} or its parents: run `adbox init`", root.display()))?;
-    let engine = Engine::open(&root)?;
+impl Panel {
+    /// Agent hooks of a sandboxed agent, run here on the trusted side against this panel's project
+    /// (the `cwd` in the hook input is ignored: the sandbox cannot point adbox at another project).
+    fn hook(&self, kind: &str, body: &[u8]) -> Resp {
+        let input: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let e = match Engine::open(&self.root) {
+            Ok(e) => e,
+            Err(err) => return Resp::err(500, &format!("{err:#}")),
+        };
+        let out = match kind {
+            "pre-tool-use" => adbox_engine::hooks::pre_tool_use(&e, &input, &adbox_modules::pkgcheck::Http),
+            "stop" => adbox_engine::hooks::stop(&e, &input),
+            _ => return Resp::err(404, &format!("no hook {kind}")),
+        };
+        Resp::json(200, json!({"output": out}))
+    }
+}
+
+/// Bind 127.0.0.1:`port` (0 = any free port). Returns the server and the port it got.
+pub fn bind(port: u16) -> Result<(tiny_http::Server, u16)> {
     let server =
         tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| anyhow::anyhow!("bind 127.0.0.1:{port}: {e}"))?;
     let port = server.server_addr().to_ip().map(|a| a.port()).context("no listening port")?;
-    let panel = Panel { root: root.clone(), token: new_token()?, port };
-    engine.audit("web.started", json!({"addr": format!("127.0.0.1:{port}")}));
-    drop(engine);
-    let url = format!("http://127.0.0.1:{port}/#token={}", panel.token);
-    let mut out = std::io::stdout().lock();
-    writeln!(out, "{}", json!({"url": url, "port": port, "root": root.display().to_string()}))?;
-    out.flush()?;
-    drop(out);
-    eprintln!("adbox panel: {url}  (Ctrl-C to stop)");
+    Ok((server, port))
+}
 
+/// Serve requests until the server is dropped. Requests are handled one at a time.
+pub fn serve_on(server: tiny_http::Server, panel: Panel) {
     for mut rq in server.incoming_requests() {
         let headers: Vec<(String, String)> = rq
             .headers()
@@ -228,6 +242,23 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
         }
         let _ = rq.respond(r);
     }
+}
+
+pub fn serve(root: &Path, port: u16) -> Result<()> {
+    let root = Engine::find_root(root)
+        .with_context(|| format!("no .adbox/ in {} or its parents: run `adbox init`", root.display()))?;
+    let engine = Engine::open(&root)?;
+    let (server, port) = bind(port)?;
+    let panel = Panel { root: root.clone(), token: new_token()?, port };
+    engine.audit("web.started", json!({"addr": format!("127.0.0.1:{port}")}));
+    drop(engine);
+    let url = format!("http://127.0.0.1:{port}/#token={}", panel.token);
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{}", json!({"url": url, "port": port, "root": root.display().to_string()}))?;
+    out.flush()?;
+    drop(out);
+    eprintln!("adbox panel: {url}  (Ctrl-C to stop)");
+    serve_on(server, panel);
     Ok(())
 }
 

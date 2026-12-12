@@ -15,6 +15,8 @@ env:
   OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
   GITLEAKS_VERSION: 8.30.1
   GITLEAKS_TGZ_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  OPENGREP_VERSION: v2.1.0
+  OPENGREP_SHA256: d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974
 
 jobs:
   build-test:
@@ -38,7 +40,10 @@ jobs:
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "${GITLEAKS_TGZ_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
           tar -xzf /tmp/gitleaks.tgz -C "$HOME/.local/bin" gitleaks
-          chmod +x "$HOME/.local/bin/osv-scanner" "$HOME/.local/bin/gitleaks"
+          curl -fsSL -o "$HOME/.local/bin/opengrep" \
+            "https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}/opengrep_linux_x86"
+          echo "${OPENGREP_SHA256}  $HOME/.local/bin/opengrep" | sha256sum -c -
+          chmod +x "$HOME/.local/bin/osv-scanner" "$HOME/.local/bin/gitleaks" "$HOME/.local/bin/opengrep"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - run: cargo fmt --all --check
@@ -54,6 +59,11 @@ jobs:
         run: bash tests/e2e/modules.sh
       - name: "e2e stage 2: verification, task contracts, RoleGraph adapter"
         run: bash tests/e2e/stage2-verification.sh
+
+      - name: "e2e stage 3: sandbox, egress proxy, secret broker, kill switch, probes, SAST, ShieldTrail"
+        run: |
+          echo "landlock ABI: $(python3 -c 'import ctypes; print(ctypes.CDLL(None).syscall(444, None, 0, 1))')"
+          bash tests/e2e/stage3-protection.sh
 
       - name: adbox gate on adbox itself
         run: |

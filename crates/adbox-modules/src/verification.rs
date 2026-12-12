@@ -5,11 +5,10 @@
 //! here, never taken from the agent.
 
 use adbox_core::*;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use regex::Regex;
 use serde_json::json;
 use std::path::Path;
-use std::process::Command;
 use std::sync::OnceLock;
 
 pub struct Verification;
@@ -145,11 +144,7 @@ pub fn integrity_findings(diff: &[FileDiff], base: &str) -> Vec<Finding> {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").args(args).current_dir(root).output().context("run git")?;
-    if !out.status.success() {
-        anyhow::bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    adbox_runner::git(root, args)
 }
 
 /// The ref the change is measured against.
