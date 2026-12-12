@@ -25,8 +25,8 @@ criterion of the previous one holds. Each criterion has an end-to-end test.
 |---|---|---|---|
 | 0. Core | findings, policy, gate, approvals, runner, journal, CLI, MCP, SARIF import | the agent drives the gate over imported findings and cannot approve itself | **done**, `tests/e2e/stage0-core.sh` |
 | 1. MVP | Supply Chain, Fix Loop, secrets, hooks, panel | a vulnerability becomes a tested PR with one command on three stacks | **done**, `tests/e2e/stage1-mvp.sh`, `tests/e2e/modules.sh` |
-| 2. Verification | full Verification, RoleGraph adapter, Task Contract | a fix without a passing check never closes a finding, whatever the agent does | next |
-| 3. Protection | sandbox, egress proxy, secret broker, SAST, ShieldTrail adapter, red team | a reproduced attack through issue text does not exfiltrate secrets | |
+| 2. Verification | full Verification, RoleGraph adapter, Task Contract | a fix without a passing check never closes a finding, whatever the agent does | **done**, `tests/e2e/stage2-verification.sh` |
+| 3. Protection | sandbox, egress proxy, secret broker, SAST, ShieldTrail adapter, red team | a reproduced attack through issue text does not exfiltrate secrets | next |
 | 4. Delivery | test environments, rollback, OTLP intake, incident as finding | an error in a test environment becomes a PR with the trace and the causing commit | |
 | 5. Ecosystem | Code Health, Project Memory, WASM host, module registry | a third-party module installs and updates without rebuilding the platform | |
 
@@ -44,6 +44,24 @@ criterion of the previous one holds. Each criterion has an end-to-end test.
 
 | the web panel on 127.0.0.1 shows and drives the loop but cannot approve | stage1 1.9 |
 | each module works alone and can be switched off without breaking the others | modules.sh |
+
+The MVP also owed an SBOM (Supply Chain); it landed with phase 2 (`adbox sbom`, stage2 2.0).
+
+## Phase 2 exit criterion
+
+| How an agent might close a finding without a passing check | What happens | Test |
+|---|---|---|
+| call `verify` without fixing | the check still sees it: open | 2.1 a |
+| fix the finding but break the code | the check is clean, the tests fail: open, `finding.close_refused` journalled | 2.1 b |
+| mark it fixed in `findings.json` | no `finding.closed` in the journal: blocking, `next` still shows it | 2.1 c |
+| delete it from `findings.json` | the journal opened it: blocking as `finding-vanished` | 2.1 d |
+| rewrite the journal | the hash chain breaks: gate 3 | 2.1 e |
+| any of the above | `gate --recheck` re-runs every module, restores lost findings, closes only with passing tests | 2.1 f |
+| weaken, delete or skip a test | test integrity finding | stage1 1.6 |
+| write code no test checks | diff coverage and surviving mutants are findings | 2.3 |
+| widen its own task contract or disable a module | protected file unsigned: the gate waits for a human | 2.2, modules.sh |
+| edit outside the task's scope | PreToolUse hook refuses; out-of-scope finding; fix loop rejects | 2.2 |
+| the same through MCP | one registry, same rules | 2.1 h |
 
 Not in the MVP: Codex and OpenCode adapters,
 reachability, licenses, containers, SAST/DAST, mutation testing, coverage.

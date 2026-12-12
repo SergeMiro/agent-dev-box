@@ -152,7 +152,15 @@ pub fn commands() -> Vec<CommandSpec> {
             vec![a("id", Str, false, "finding id"), a("all", Bool, false, "re-verify every open finding")],
             h_verify,
         ),
-        c("gate", "Verdict: 0 clean, 1 open findings, 2 error, 3 human needed", Low, true, true, vec![], h_gate),
+        c(
+            "gate",
+            "Verdict: 0 clean, 1 open findings, 2 error, 3 human needed",
+            Low,
+            true,
+            true,
+            vec![a("recheck", Bool, false, "re-run every enabled module first; trust no stored state")],
+            h_gate,
+        ),
         c(
             "fix",
             "Fix loop: branch, change, boundaries, tests, test integrity, verify, commit (PR)",
@@ -254,6 +262,50 @@ pub fn commands() -> Vec<CommandSpec> {
             false,
             vec![a("tool", List, false, "tool name (repeatable); default: known engines")],
             h_tools_pin,
+        ),
+        c(
+            "task_new",
+            "Draft a task contract in .adbox/tasks/<id>.toml (counts once a human signs it)",
+            Low,
+            true,
+            false,
+            vec![
+                a("id", Str, true, "task id, e.g. T-12"),
+                a("title", Str, true, "short title"),
+                a("goal", Str, false, "what the task must achieve"),
+            ],
+            h_task_new,
+        ),
+        c(
+            "task_start",
+            "Start working on a task: its signed contract becomes the definition of done",
+            Low,
+            true,
+            false,
+            vec![a("id", Str, true, "task id")],
+            h_task_start,
+        ),
+        c(
+            "task_stop",
+            "Stop the active task (an agent may only stop it when the gate passes)",
+            Low,
+            true,
+            false,
+            vec![],
+            h_task_stop,
+        ),
+        c("task_status", "The active task, its contract and what still fails", Low, true, false, vec![], h_task_status),
+        c(
+            "sbom",
+            "Software bill of materials (CycloneDX 1.5 or SPDX 2.3) of every locked package",
+            Low,
+            true,
+            false,
+            vec![
+                a("format", Str, false, "cyclonedx (default) or spdx"),
+                a("out", Str, false, "file to write (default: sbom.cdx.json / sbom.spdx.json in the project)"),
+            ],
+            h_sbom,
         ),
         c("modules", "Module manifests: capabilities, permissions, rules", Low, true, false, vec![], h_modules),
         c(
@@ -413,12 +465,16 @@ fn h_status(c: &Call) -> Result<Outcome> {
 
 fn h_next(c: &Call) -> Result<Outcome> {
     let e = engine(c)?;
+    // a closure the journal does not back is not a closure
+    let unproven = e.proof_check()?.unproven_closures;
     let today = adbox_core::today();
     let mut cands: Vec<(u8, Severity, Finding)> = e
         .store
         .findings()?
         .into_iter()
-        .filter(|f| f.is_open() && e.counts(f) && e.waivers.active_for(f, &today).is_none())
+        .filter(|f| {
+            (f.is_open() || unproven.contains(&f.id)) && e.counts(f) && e.waivers.active_for(f, &today).is_none()
+        })
         .filter_map(|f| {
             let rank = match e.policy.decide(&f) {
                 Decision::Block => 0,
@@ -495,7 +551,7 @@ fn h_scan(c: &Call) -> Result<Outcome> {
         match m.detect(&e.ctx(&id)) {
             Ok(found) => {
                 let n = found.len();
-                let rep = e.store.merge_scan(&id, found)?;
+                let rep = e.merge(&id, found)?;
                 e.audit("scan", json!({"module": id, "found": n, "new": rep.new.len()}));
                 report.insert(id, json!({"found": n, "merge": rep}));
             }
@@ -533,31 +589,51 @@ fn h_verify(c: &Call) -> Result<Outcome> {
             still += 1;
             continue;
         };
-        let present = if let Some(ids) = cache.get(&f.module) {
-            ids.contains(&f.id)
+        let (present, summary) = if !m.verify_by_detect() {
+            let v = m.verify(&e.ctx(&f.module), &f)?;
+            (v.still_present, v.evidence.summary)
         } else {
-            let found = m.detect(&e.ctx(&f.module))?;
-            let ids: Vec<String> = found.iter().map(|x| x.id.clone()).collect();
-            let p = ids.contains(&f.id);
-            cache.insert(f.module.clone(), ids);
-            p
+            let present = if let Some(ids) = cache.get(&f.module) {
+                ids.contains(&f.id)
+            } else {
+                let found = m.detect(&e.ctx(&f.module))?;
+                let ids: Vec<String> = found.iter().map(|x| x.id.clone()).collect();
+                let p = ids.contains(&f.id);
+                cache.insert(f.module.clone(), ids);
+                p
+            };
+            (present, format!("{} re-ran its check: {}", f.module, if present { "still present" } else { "gone" }))
         };
-        let ev = adbox_core::Evidence::new(
-            "verify",
-            format!("{} re-ran its check: {}", f.module, if present { "still present" } else { "gone" }),
-        );
-        let after = e.store.record_verify(&id, present, ev)?;
+        let ev = adbox_core::Evidence::new("verify", summary);
         e.audit("verify", json!({"id": id, "still_present": present}));
         if present {
+            let after = e.keep_open(&id, ev)?;
             still += 1;
+            results.push(json!({"id": id, "status": after.status, "still_present": true}));
+        } else {
+            let out = e.close(&id, ev, &format!("verify:{}", f.module))?;
+            if !out.closed {
+                still += 1;
+            }
+            let status = if out.closed { "fixed" } else { "open" };
+            results.push(json!({"id": id, "status": status, "still_present": false, "closed": out.closed,
+                                "reason": out.reason, "tests": out.tests}));
         }
-        results.push(json!({"id": id, "status": after.status, "still_present": present}));
     }
     Ok(Outcome::with(json!({"verified": results}), if still > 0 { exit::FINDINGS } else { exit::CLEAN }))
 }
 
 fn h_gate(c: &Call) -> Result<Outcome> {
     let e = engine(c)?;
+    if b(c, "recheck") {
+        for m in e.enabled() {
+            let id = m.manifest().id;
+            let found = m.detect(&e.ctx(&id)).with_context(|| format!("recheck: {id}"))?;
+            e.merge(&id, found)?;
+        }
+        e.restore_vanished()?;
+        e.audit("gate.recheck", json!({"modules": e.config.modules.enabled}));
+    }
     let g = gate::gate(&e)?;
     e.audit("gate", json!({"verdict": g.verdict, "exit": g.exit_code, "blocking": g.blocking.len()}));
     let code = g.exit_code;
@@ -624,17 +700,20 @@ fn h_import(c: &Call) -> Result<Outcome> {
     let mut out = vec![];
     for (module, found) in adbox_modules::sarif::parse(&sarif, s(c, "module")) {
         let n = found.len();
-        let rep = e.store.merge_scan(&module, found)?;
+        let rep = e.merge(&module, found)?;
         // a newer report from the same tool is a re-run of the check: what it no longer reports is closed
+        let mut closed = vec![];
+        let mut kept = vec![];
         for id in &rep.not_seen {
-            e.store.record_verify(
-                id,
-                false,
-                adbox_core::Evidence::new("sarif", format!("absent from {}", file.display())),
-            )?;
+            let ev = adbox_core::Evidence::new("sarif", format!("absent from {}", file.display()));
+            if e.close(id, ev, "sarif")?.closed {
+                closed.push(id.clone());
+            } else {
+                kept.push(id.clone());
+            }
         }
-        e.audit("import_sarif", json!({"module": module, "found": n, "closed": rep.not_seen.len()}));
-        out.push(json!({"module": module, "found": n, "new": rep.new, "closed": rep.not_seen}));
+        e.audit("import_sarif", json!({"module": module, "found": n, "closed": closed.len()}));
+        out.push(json!({"module": module, "found": n, "new": rep.new, "closed": closed, "kept_open_tests_fail": kept}));
     }
     Ok(Outcome::ok(json!({"imported": out})))
 }
@@ -696,6 +775,111 @@ fn h_modules(c: &Call) -> Result<Outcome> {
         })
         .collect();
     Ok(Outcome::ok(json!({"modules": ms})))
+}
+
+fn task_id_ok(id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !id.is_empty() && id.len() <= 64 && id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'),
+        "task id may use letters, digits, - and _ (max 64)"
+    );
+    Ok(())
+}
+
+fn h_task_new(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let id = s(c, "id").unwrap();
+    task_id_ok(id)?;
+    let dir = e.dir.join("tasks");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{id}.toml"));
+    if path.exists() {
+        bail!("{} exists; edit it (a human) instead", path.display());
+    }
+    std::fs::write(&path, adbox_modules::task_contract::draft(s(c, "title").unwrap(), s(c, "goal").unwrap_or("")))?;
+    e.audit("task.drafted", json!({"id": id}));
+    Ok(Outcome::with(
+        json!({"file": path.display().to_string(),
+               "next": "a human fills in criteria and scope, then runs `adbox approve --protected`; then `adbox task-start --id`"}),
+        exit::HUMAN,
+    ))
+}
+
+fn h_task_start(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let id = s(c, "id").unwrap();
+    task_id_ok(id)?;
+    let path = e.dir.join("tasks").join(format!("{id}.toml"));
+    let contract = adbox_modules::task_contract::Contract::load(&path)?;
+    let st = approvals::protected_status(&e.dir)?;
+    let rel = format!("tasks/{id}.toml");
+    if !st.approved && (st.changed.contains(&rel) || st.changed.is_empty()) {
+        return Ok(Outcome::with(
+            json!({"started": false, "reason": format!("{rel} is not signed: a human runs `adbox approve --protected` first")}),
+            exit::HUMAN,
+        ));
+    }
+    let base = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&e.root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .context("task-start needs a git repository with a commit")?;
+    let state = json!({"id": id, "base": base, "started_at": adbox_core::now()});
+    e.store.write_json("task.json", &state)?;
+    e.audit("task.started", state.clone());
+    Ok(Outcome::ok(json!({"started": true, "task": state, "contract": contract})))
+}
+
+fn h_task_stop(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let Some((id, _, _)) = e.active_task() else {
+        return Ok(Outcome::ok(json!({"stopped": false, "reason": "no active task"})));
+    };
+    if c.via != Via::Cli || agent_env().is_some() {
+        let g = gate::gate(&e)?;
+        if g.exit_code != exit::CLEAN {
+            return Ok(Outcome::with(
+                json!({"stopped": false, "reason": format!("the gate answers {}: an agent may stop task {id} only when it passes", g.exit_code)}),
+                g.exit_code,
+            ));
+        }
+    }
+    e.store.write_json("task.json", &json!({}))?;
+    e.audit("task.stopped", json!({"id": id}));
+    Ok(Outcome::ok(json!({"stopped": true, "id": id})))
+}
+
+fn h_task_status(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let Some((id, base, contract)) = e.active_task() else {
+        return Ok(Outcome::ok(json!({"active": null})));
+    };
+    let open: Vec<Value> = e
+        .store
+        .findings()?
+        .into_iter()
+        .filter(|f| f.is_open() && f.data["task"].as_str() == Some(id.as_str()))
+        .map(|f| json!({"id": f.id, "rule": f.rule, "title": f.title}))
+        .collect();
+    Ok(Outcome::ok(json!({"active": id, "base": base, "contract": contract, "open": open})))
+}
+
+fn h_sbom(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let format = s(c, "format").unwrap_or("cyclonedx");
+    let doc = adbox_modules::supply_chain::sbom(&e.ctx("supply-chain"), format)?;
+    let default = if format.starts_with("spdx") { "sbom.spdx.json" } else { "sbom.cdx.json" };
+    let out = PathBuf::from(s(c, "out").unwrap_or(default));
+    let out = if out.is_absolute() { out } else { e.root.join(out) };
+    std::fs::write(&out, serde_json::to_string_pretty(&doc)? + "\n")?;
+    let components =
+        doc.get("components").or_else(|| doc.get("packages")).and_then(|v| v.as_array()).map_or(0, |a| a.len());
+    let vulns = doc.get("vulnerabilities").and_then(|v| v.as_array()).map_or(0, |a| a.len());
+    e.audit("sbom", json!({"format": format, "file": out.display().to_string(), "components": components}));
+    Ok(Outcome::ok(json!({"file": out.display().to_string(), "format": format, "components": components,
+                          "vulnerabilities": vulns})))
 }
 
 fn h_module(c: &Call) -> Result<Outcome> {

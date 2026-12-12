@@ -14,6 +14,10 @@ adbox scan                     # run the modules, record findings
 adbox gate                     # 0 clean · 1 open findings · 2 run error · 3 a human must decide
 adbox fix --id sc-3f1a… --pr   # vulnerable dependency → branch → tests → verified commit → PR
 adbox agent-install --agent claude   # Stop hook, PreToolUse hook, MCP server
+adbox gate --recheck           # re-run every module first: trust no stored state
+adbox task-new --id T-1 --title "..."   # draft a task contract; a human fills it in and signs
+adbox task-start --id T-1      # its acceptance checks and scope become the definition of done
+adbox sbom                     # CycloneDX 1.5 (or --format spdx) of every locked package
 adbox module --disable secrets # switch a module off (a protected change: a human signs it)
 adbox serve                    # web panel on 127.0.0.1, prints the URL with a one-time token
 ```
@@ -37,7 +41,7 @@ adbox serve                    # web panel on 127.0.0.1, prints the URL with a o
 10. **The platform is a target too.** Pinned tools, a scrubbed environment for them,
     a hash-chained journal, its own CI goes through its own gate.
 
-## What works today (phases 0 and 1)
+## What works today (phases 0, 1 and 2)
 
 | Part | Status |
 |---|---|
@@ -56,6 +60,11 @@ adbox serve                    # web panel on 127.0.0.1, prints the URL with a o
 | **Package check before install:** exists, age, OSV `MAL-` advisories | done |
 | **Secrets (AppSec minimum):** Betterleaks or Gitleaks; the secret value is never stored | done |
 | **Verification minimum:** deleted / weakened / skipped tests in a diff, project test run | done |
+| **SBOM:** CycloneDX 1.5 or SPDX 2.3 through the pinned OSV-Scanner | done |
+| **A finding closes only with a passing check:** its own re-check *and* the project tests; every close is journalled; the gate distrusts a state the journal does not back; `gate --recheck` trusts no state | done |
+| **Task Contract:** human-signed acceptance criteria run as commands, change scope enforced in the hook, the fix loop and the gate | done |
+| **Verification, full:** diff coverage (LCOV), mutation of changed lines (guard removal, operator flips), flaky tests; a check that cannot run is a finding | done |
+| **Access:** RoleGraph adapter (role × endpoint, owner / tenant / field leaks), re-checked by RoleGraph's own repro | done |
 | SARIF import from any scanner (Opengrep, CodeQL, zizmor, Trivy...) | done |
 | Web panel and HTTP API on 127.0.0.1 (token, Host/Origin checks, strict CSP; never approves) | done |
 | Modules switched on and off one by one (`adbox module`, or the panel) | done |
@@ -101,6 +110,46 @@ back on and they count again. Core guards stay on whatever is enabled: the `.adb
 the human-only command guard, the fix loop's own test-integrity and boundary checks, and imported
 SARIF findings. `config.toml` is protected, so the gate answers 3 until a human signs the change.
 
+## The exit criterion of phase 2
+
+*A fix without a passing check never closes a finding, whatever the agent does.* Closing goes through
+one function. It needs the finding's own check to come back clean and the project tests to pass
+(`[verification] require_tests_to_close`, on by default), and it writes `finding.closed` to the
+hash-chained journal. The gate compares `findings.json` with the journal: a finding marked fixed
+without a journalled check, or one the journal opened that disappeared from the state, blocks. A
+rewritten journal breaks the chain and hands the gate to a human. `adbox gate --recheck` re-runs
+every module and restores lost findings from the journal; CI starts from an empty state anyway.
+`tests/e2e/stage2-verification.sh` section 2.1 tries each of these as an agent would.
+
+## Task contracts
+
+`.adbox/tasks/<id>.toml` holds the goal, acceptance criteria (each with a `check` command), the
+change scope (`allow` / `deny` globs) and the definition of done (`tests`, `diff_coverage`,
+`mutation`, `flaky_runs`). Contracts are protected files: an agent may draft one with `task-new`,
+but `task-start` refuses until a human signs it, and editing it later sends the gate to 3. While a
+task runs, failing criteria and changed files outside the scope are findings, the PreToolUse hook
+refuses edits outside the scope, and the fix loop rejects changes that leave it. A criterion with
+no command is `ask`: a human confirms it. An agent may stop a task only when the gate passes.
+
+## Deeper verification
+
+Configured in `[verification]` or raised by the active contract (`done`), never lowered by it:
+
+* `diff_coverage_min = 80`: share of changed lines the tests execute. LCOV comes from the stack's
+  tool (`node --test --experimental-test-coverage`, `coverage.py`, `cargo llvm-cov`) or from
+  `coverage_command` (`{lcov}` is replaced with the output path).
+* `mutation = true`: each changed line is broken once (a guard removed, a comparison or boolean
+  flipped) and the tests run; a mutant nobody notices is a finding. Each run is time-boxed, killed
+  as a process group, and files are restored even after a crash (`mutation-pending.json`).
+* `flaky_runs = 3`: the suite runs that many times; different answers on the same code is a finding.
+
+## Access (RoleGraph)
+
+[RoleGraph](https://github.com/SergeMiro/rolegraph) signs in as every role of a Next.js app and
+proves who can call what. The `access` module reads its `rolegraph/state.json`, can run
+`[access] refresh = [["ci"]]` first, and re-checks a finding with `rolegraph verify --id`, so the
+leak is closed by RoleGraph replaying the request, not by anyone's word.
+
 ## Web panel
 
 `adbox serve [--port 7878]` serves the panel and `POST /api/<command>` on 127.0.0.1. The API is
@@ -144,6 +193,7 @@ cargo test                          # unit tests
 bash tests/e2e/stage0-core.sh       # phase 0 exit criterion and core guarantees
 bash tests/e2e/stage1-mvp.sh        # the seven MVP acceptance criteria and the panel, real tools and network
 bash tests/e2e/modules.sh           # every module alone, then switched on and off in combinations
+bash tests/e2e/stage2-verification.sh   # phase 2: exit criterion, contracts, coverage, mutation, RoleGraph
 ```
 
 Stage 1 builds vulnerable Node, Rust and Python projects on the fly (no vulnerable lockfile is
@@ -158,6 +208,11 @@ committed here), runs the real engines, and stubs only `gh` so no real pull requ
   (editor tools, redirects, `sed -i`, scripts); a determined agent can find others until the sandbox lands.
   Tampering still cannot make the gate pass: unsigned changes push it to exit 3.
 * Package checks fail closed: offline, installs are blocked.
+* The journal's hash chain has no secret: an agent that rewrites the journal *and* recomputes every
+  hash defeats the local comparison. `gate --recheck` and CI (which starts from an empty state)
+  do not depend on it; the phase 3 sandbox keeps the agent away from `.adbox/state`.
+* Mutation operators are textual (one per changed line). They catch untested guards and comparisons,
+  not every semantic gap; `cargo-mutants`, Stryker or mutmut can be added through SARIF.
 
 ## License
 

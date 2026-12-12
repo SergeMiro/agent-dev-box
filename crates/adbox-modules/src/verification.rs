@@ -174,24 +174,53 @@ impl Module for Verification {
         Manifest {
             id: MODULE.into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            summary: "Test integrity of a change (deleted / weakened / skipped tests) and the project's test run"
+            summary: "Test integrity, diff coverage, mutation of changed lines, flaky tests, the project's test run"
                 .into(),
             provides: vec!["test-integrity".into(), "tests".into()],
             requires: vec![],
             permissions: Permissions { paths: vec![".".into()], hosts: vec![], tools: vec!["git".into()] },
-            rules: vec!["test-deleted".into(), "test-weakened".into(), "test-skipped".into(), "tests-failing".into()],
+            rules: vec![
+                "test-deleted".into(),
+                "test-weakened".into(),
+                "test-skipped".into(),
+                "tests-failing".into(),
+                "diff-uncovered".into(),
+                "mutant-survived".into(),
+                "tests-flaky".into(),
+                "check-unavailable".into(),
+            ],
         }
     }
 
     fn detect(&self, ctx: &Ctx) -> Result<Vec<Finding>> {
         let mut out = vec![];
+        let tests: Vec<String> = ctx
+            .config
+            .get("test_command")
+            .and_then(|c| c.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
         if ctx.root.join(".git").exists() {
             if let Some(base) = base_ref(ctx) {
                 let diff =
                     git(ctx.root, &["diff", "--no-color", "--unified=0", "-M", &base, "--", ".", ":(exclude).adbox"])?;
                 let short = &base[..base.len().min(10)];
                 out.extend(integrity_findings(&parse_diff(&diff), short));
+                // the deep checks are slow: never in the Stop hook (`fast`)
+                if !ctx.cfg_bool("fast", false) {
+                    let min = ctx.cfg_i64("diff_coverage_min", 0);
+                    if min > 0 {
+                        out.extend(crate::deep::coverage_findings(ctx, &base, min as u64)?);
+                    }
+                    if ctx.cfg_bool("mutation", false) {
+                        out.extend(crate::deep::mutation_findings(ctx, &base, &tests)?);
+                    }
+                }
             }
+        }
+        let runs = ctx.cfg_i64("flaky_runs", 0);
+        if runs > 1 && !ctx.cfg_bool("fast", false) {
+            out.extend(crate::deep::flaky_findings(ctx, &tests, runs as u64)?);
         }
         if ctx.cfg_bool("run_tests", false) {
             if let Some(cmd) = ctx.config.get("test_command").and_then(|c| c.as_array()) {
@@ -222,15 +251,36 @@ impl Module for Verification {
             risk: RiskClass::Low,
             files: if path.is_empty() { vec![] } else { vec![path.clone()] },
             steps: vec![],
-            agent_prompt: format!(
-                "Test integrity (adbox finding {id}, rule {rule}): {msg}\n\
-                 Restore the removed or disabled checks in {path} and fix the code under test instead. \
-                 If the test is genuinely obsolete, stop and ask the human for a waiver: do not decide it yourself. \
-                 Then run `adbox verify --id {id}`.",
-                id = f.id,
-                rule = f.rule,
-                msg = f.message
-            ),
+            agent_prompt: match f.rule.as_str() {
+                "diff-uncovered" | "mutant-survived" => format!(
+                    "adbox finding {id} ({rule}): {msg}\nWrite tests that execute and check these lines; a test that \
+                     fails on the broken version is the proof. Do not delete or simplify the code to dodge the check. \
+                     Then run `adbox verify --id {id}`.",
+                    id = f.id,
+                    rule = f.rule,
+                    msg = f.message
+                ),
+                "tests-flaky" => format!(
+                    "adbox finding {id}: {msg}\nFind the order, time or shared-state dependency and remove it; \
+                     never retry or skip the test. Then run `adbox verify --id {id}`.",
+                    id = f.id,
+                    msg = f.message
+                ),
+                "check-unavailable" => format!(
+                    "adbox finding {id}: {msg}\nThis is the human's call (tool install or [verification] command).",
+                    id = f.id,
+                    msg = f.message
+                ),
+                _ => format!(
+                    "Test integrity (adbox finding {id}, rule {rule}): {msg}\n\
+                     Restore the removed or disabled checks in {path} and fix the code under test instead. \
+                     If the test is genuinely obsolete, stop and ask the human for a waiver: do not decide it yourself. \
+                     Then run `adbox verify --id {id}`.",
+                    id = f.id,
+                    rule = f.rule,
+                    msg = f.message
+                ),
+            },
             human_steps: vec!["If removing the test is intended, add a waiver with a reason and expiry (human).".into()],
         })
     }

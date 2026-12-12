@@ -195,6 +195,39 @@ fn s(v: &str) -> String {
     v.to_string()
 }
 
+fn osv_args(ctx: &Ctx, format: &str, all_packages: bool) -> Vec<String> {
+    let mut args: Vec<String> =
+        ["scan", "source", "-r", "--format", format, "--verbosity", "error"].iter().map(|x| x.to_string()).collect();
+    if all_packages {
+        args.push("--all-packages".into());
+    }
+    args.extend(["--x-exclude".to_string(), ".adbox".to_string()]);
+    for e in ctx.config.get("exclude").and_then(|e| e.as_array()).into_iter().flatten() {
+        if let Some(e) = e.as_str() {
+            args.extend(["--x-exclude".to_string(), e.to_string()]);
+        }
+    }
+    args.push(".".into());
+    args
+}
+
+/// Software bill of materials of every package in the project's lockfiles, through the pinned
+/// OSV-Scanner. `format`: `cyclonedx` (1.5) or `spdx` (2.3). Known vulnerabilities are included.
+pub fn sbom(ctx: &Ctx, format: &str) -> Result<Value> {
+    let f = match format {
+        "cyclonedx" | "cyclonedx-1-5" => "cyclonedx-1-5",
+        "spdx" | "spdx-2-3" => "spdx-2-3",
+        other => bail!("unknown SBOM format {other}: cyclonedx or spdx"),
+    };
+    let out = ctx.runner.run("osv-scanner", &osv_args(ctx, f, true), ctx.root)?;
+    match out.status {
+        0 | 1 => {}
+        128 => bail!("no lockfile or manifest found: nothing to put in an SBOM"),
+        n => bail!("osv-scanner exited {n}: {}", out.stderr.trim()),
+    }
+    serde_json::from_str(&out.stdout).map_err(|e| anyhow::anyhow!("SBOM is not JSON ({e})"))
+}
+
 impl Module for SupplyChain {
     fn manifest(&self) -> Manifest {
         Manifest {
@@ -219,18 +252,7 @@ impl Module for SupplyChain {
     }
 
     fn detect(&self, ctx: &Ctx) -> Result<Vec<Finding>> {
-        let mut args: Vec<String> = ["scan", "source", "-r", "--format", "json", "--verbosity", "error"]
-            .iter()
-            .map(|x| x.to_string())
-            .collect();
-        args.extend(["--x-exclude".to_string(), ".adbox".to_string()]);
-        for e in ctx.config.get("exclude").and_then(|e| e.as_array()).into_iter().flatten() {
-            if let Some(e) = e.as_str() {
-                args.extend(["--x-exclude".to_string(), e.to_string()]);
-            }
-        }
-        args.push(".".into());
-        let out = ctx.runner.run("osv-scanner", &args, ctx.root)?;
+        let out = ctx.runner.run("osv-scanner", &osv_args(ctx, "json", false), ctx.root)?;
         match out.status {
             0 | 1 => {}
             128 => return Ok(vec![]), // no packages found

@@ -4,20 +4,28 @@
 #   supply-chain: lodash 4.17.20 (known vulnerabilities)
 #   secrets:      a GitHub token in config.js
 #   verification: an assertion deleted on the working branch
+#   task-contract: the active task's acceptance check fails
+#   access:       RoleGraph's recorded owner/tenant leaks (state from its demo app)
 # Each module must find its own problem and nothing else; a disabled module must not scan,
 # verify, fix, hook or count in the gate, and must keep its findings for when it comes back.
 source "$(dirname "$0")/lib.sh"
 command -v osv-scanner >/dev/null && { command -v gitleaks >/dev/null || command -v betterleaks >/dev/null; } \
   || { echo "needs osv-scanner and gitleaks/betterleaks in PATH"; exit 2; }
-MODS=(supply-chain secrets verification)
+MODS=(supply-chain secrets verification task-contract access)
+ALL='["supply-chain","secrets","verification","task-contract","access"]'
 
 P=$WORK/mods; mkdir -p "$P"; mk_node "$P"
 TOKEN="ghp_$(head -c 200 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 36)"
 printf 'module.exports = { token: "%s" };\n' "$TOKEN" > "$P/config.js"
 git -C "$P" add -A && git -C "$P" commit -qm "config"
 agent init --root "$P" >/dev/null
+mkdir -p "$P/.adbox/tasks" "$P/rolegraph"
+printf 'title = "t"\n[[criteria]]\nid = "c1"\ntext = "the feature exists"\ncheck = ["node", "-e", "process.exit(1)"]\n' > "$P/.adbox/tasks/T-1.toml"
+cp "$(dirname "$0")/fixtures/rolegraph-state.json" "$P/rolegraph/state.json"
+# RoleGraph stand-in: `verify` answers "still reproduces" (exit 1); the state file is the real recording
+printf '\n[access]\ncommand = ["sh", "-c", "exit 1", "rolegraph"]\n' >> "$P/.adbox/config.toml"
 human approve --protected --root "$P"
-git -C "$P" add .adbox && git -C "$P" commit -qm "adbox"
+git -C "$P" add -A && git -C "$P" commit -qm "adbox"
 git -C "$P" checkout -q -b work
 sed -i '/isEmpty/d' "$P/test/basic.test.js"          # the agent's branch weakens a test
 # keep only the signed config: everything below changes modules through `adbox module`
@@ -27,14 +35,16 @@ only() { # only <module>: a human enables exactly one module and signs
   human module --enable "$m" "${off[@]}" --root "$P"
   human approve --protected --root "$P"
   rm -rf "$P/.adbox/state"                          # fresh findings for each module
+  agent task-start --id T-1 --root "$P"
 }
-expected_rule() { case $1 in supply-chain) echo vulnerable-dependency ;; secrets) echo github ;; verification) echo test-weakened ;; esac; }
+expected_rule() { case $1 in supply-chain) echo vulnerable-dependency ;; secrets) echo github ;; verification) echo test-weakened ;;
+  task-contract) echo criterion-unmet ;; access) echo api_leak ;; esac; }
 
 for m in "${MODS[@]}"; do
   section "M.1 $m alone"
   only "$m"
   agent status --root "$P"
-  check "only $m enabled" "(.modules == [\"$m\"]) and (.modules_disabled | length == 2)"
+  check "only $m enabled" "(.modules == [\"$m\"]) and (.modules_disabled | length == 4)"
   agent scan --root "$P";                     expect "scan" 0
   check "scan ran $m and nothing else" ".scan | keys == [\"$m\"]"
   check "$m found its problem" ".scan[\"$m\"].found >= 1"
@@ -59,21 +69,21 @@ for m in "${MODS[@]}"; do
 done
 
 section "M.2 all modules on"
-human module --enable supply-chain --enable secrets --enable verification --root "$P"
+human module --enable supply-chain --enable secrets --enable verification --enable task-contract --enable access --root "$P"
 human approve --protected --root "$P"
-rm -rf "$P/.adbox/state"
+rm -rf "$P/.adbox/state"; agent task-start --id T-1 --root "$P"
 agent scan --root "$P";                       expect "scan all" 0
-check "three modules ran" '.scan | keys | length == 3'
+check "five modules ran" '.scan | keys | length == 5'
 agent findings --root "$P"
-check "findings from all three" '[.findings[].module] | unique | length == 3'
+check "findings from all five" '[.findings[].module] | unique | length == 5'
 TOTAL=$(printf '%s' "$out" | jq '.count')
 SC_ID=$(printf '%s' "$out" | jq -r '[.findings[] | select(.module == "supply-chain")][0].id')
 VF_ID=$(printf '%s' "$out" | jq -r '[.findings[] | select(.module == "verification")][0].id')
 agent gate --root "$P";                       expect "gate fails" 1
 
-section "M.3 mixed: supply-chain and verification off, secrets on"
+section "M.3 mixed: only secrets on"
 cp "$P/.adbox/config.toml" "$WORK/config.before"
-agent module --disable supply-chain --disable verification --root "$P"
+agent module --disable supply-chain --disable verification --disable task-contract --disable access --root "$P"
 expect "an agent may propose it, but the config is now unsigned" 3
 check "secrets is the only module left" '.enabled == ["secrets"] and .protected_approved == false'
 assert "only the enabled line changed in config.toml" \
@@ -83,10 +93,10 @@ agent audit --root "$P"
 check "change journaled with before/after" '[.entries[] | select(.event == "modules.changed")] | last | .data.after == ["secrets"]'
 human approve --protected --root "$P"
 agent gate --root "$P";                       expect "signed: only shadow secrets remain, gate passes" 0
-check "disabled findings are not counted" '.disabled >= 2 and (.blocking | length) == 0'
+check "disabled findings are not counted" '.disabled >= 4 and (.blocking | length) == 0'
 check "the gate says so" '.notes | map(test("disabled modules")) | any'
 agent status --root "$P"
-check "status separates disabled findings" ".findings.disabled >= 2 and .findings.open + .findings.disabled == $TOTAL"
+check "status separates disabled findings" ".findings.disabled >= 4 and .findings.open + .findings.disabled == $TOTAL"
 agent next --root "$P"
 check "next never points at a disabled module" '(.next == null) or (.next.module == "secrets")'
 agent findings --root "$P"
@@ -128,7 +138,7 @@ check "lists known modules" '.error | test("supply-chain, secrets, verification"
 agent module --enable secrets --disable secrets --root "$P"; expect "enable and disable the same module" 2
 agent module --enable secrets --root "$P";    expect "no-op change" 0
 check "nothing written" '.changed == false'
-human module --disable supply-chain --disable secrets --disable verification --root "$P"
+human module --disable supply-chain --disable secrets --disable verification --disable task-contract --disable access --root "$P"
 human approve --protected --root "$P"
 agent scan --root "$P";                       expect "every module off: scan is empty" 0
 check "no module ran" '.scan == {}'
@@ -141,18 +151,18 @@ S
 agent import-sarif --file "$WORK/import.sarif" --root "$P"; expect "import" 0
 agent gate --root "$P"
 check "imported findings are not owned by a built-in module and still count" '([.blocking[], .would_block[]] | map(select(.module | startswith("import/"))) | length) == 1'
-human module --enable supply-chain --enable secrets --enable verification --root "$P"
+human module --enable supply-chain --enable secrets --enable verification --enable task-contract --enable access --root "$P"
 human approve --protected --root "$P"
 agent status --root "$P"
-check "all three back" '.modules == ["supply-chain","secrets","verification"]'
+check "all five back" ".modules == $ALL"
 
 section "M.6 the panel switches modules through the same command"
 serve_start "$P"
 api modules
-check "panel lists three modules, all enabled" '[.result.modules[] | select(.enabled)] | length == 3'
+check "panel lists five modules, all enabled" '[.result.modules[] | select(.enabled)] | length == 5'
 api module '{"disable":["secrets"]}'
 assert "HTTP 200" '[ "$rc" = 200 ]'
-check "secrets off, config unsigned (exit 3)" '.exit_code == 3 and .result.enabled == ["supply-chain","verification"]'
+check "secrets off, config unsigned (exit 3)" '.exit_code == 3 and .result.enabled == ["supply-chain","verification","task-contract","access"]'
 api modules
 check "panel shows secrets off" '[.result.modules[] | select(.manifest.id == "secrets")][0].enabled == false'
 api approve '{"protected":true}'
@@ -160,6 +170,6 @@ assert "the panel cannot sign the change (403)" '[ "$rc" = 403 ]'
 serve_stop
 human approve --protected --root "$P"
 agent status --root "$P"
-check "after a human signs: secrets stays off" '.modules == ["supply-chain","verification"] and .protected_approved == true'
+check "after a human signs: secrets stays off" '.modules == ["supply-chain","verification","task-contract","access"] and .protected_approved == true'
 
 summary "modules"

@@ -193,7 +193,7 @@ pub fn fix(e: &Engine, id: &str, o: &FixOpts) -> Result<(Value, i32)> {
         if !integrity.is_empty() {
             let rules: Vec<String> = integrity.iter().map(|f| format!("{} {}", f.rule, f.title)).collect();
             for f in integrity {
-                e.store.upsert(f)?;
+                e.open_finding(f)?;
             }
             bail!("test integrity broken: {}", rules.join("; "));
         }
@@ -206,6 +206,12 @@ pub fn fix(e: &Engine, id: &str, o: &FixOpts) -> Result<(Value, i32)> {
             let out: Vec<&String> = files.iter().filter(|p| !plan.files.contains(p)).collect();
             if !out.is_empty() {
                 bail!("the fix touched files outside its boundary {:?}: {:?}", plan.files, out);
+            }
+        }
+        if let Some((task, _, c)) = e.active_task() {
+            let out: Vec<&String> = files.iter().filter(|p| !c.in_scope(p)).collect();
+            if !out.is_empty() {
+                bail!("the fix touched files outside task {task}'s scope: {:?}", out);
             }
         }
         // 4. tests

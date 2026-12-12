@@ -137,6 +137,12 @@ pub trait Module: Send + Sync {
         Ok(VerifyOutcome { still_present, evidence: Evidence::new("verify", summary) })
     }
 
+    /// `verify` is "detect again and look for the id", so one detect can serve many findings.
+    /// Adapters with their own per-finding re-check return false.
+    fn verify_by_detect(&self) -> bool {
+        true
+    }
+
     /// Propose a rule, test or policy so the problem does not come back.
     fn prevent(&self, ctx: &Ctx, finding: &Finding) -> anyhow::Result<Prevention>;
 }

@@ -174,6 +174,58 @@ pub fn run_project(argv: &[String], cwd: &Path) -> Result<ToolOutput> {
     })
 }
 
+/// `run_project` with a deadline. The command runs in its own process group and the whole group is
+/// killed when time runs out (a mutant can turn a loop infinite; `npm test` spawns children).
+/// A timed-out run reports status 124, like coreutils `timeout`.
+pub fn run_project_timeout(argv: &[String], cwd: &Path, timeout: std::time::Duration) -> Result<ToolOutput> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let (prog, rest) = argv.split_first().context("empty command")?;
+    let mut cmd = Command::new(prog);
+    cmd.args(rest).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.process_group(0);
+    for (k, _) in std::env::vars() {
+        if looks_secret(&k) {
+            cmd.env_remove(k);
+        }
+    }
+    let mut child = cmd.spawn().with_context(|| format!("spawn {prog}"))?;
+    let mut so = child.stdout.take().context("stdout")?;
+    let mut se = child.stderr.take().context("stderr")?;
+    let to = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = so.read_to_end(&mut b);
+        b
+    });
+    let te = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = se.read_to_end(&mut b);
+        b
+    });
+    let start = std::time::Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st.code().unwrap_or(-1);
+        }
+        if start.elapsed() >= timeout {
+            timed_out = true;
+            let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
+            let _ = child.kill();
+            let _ = child.wait();
+            break 124;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let stdout = String::from_utf8_lossy(&to.join().unwrap_or_default()).into_owned();
+    let mut stderr = String::from_utf8_lossy(&te.join().unwrap_or_default()).into_owned();
+    if timed_out {
+        stderr.push_str(&format!("\nadbox: killed after {}s", timeout.as_secs()));
+    }
+    Ok(ToolOutput { status, stdout, stderr })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +236,21 @@ mod tests {
         std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
+    }
+
+    #[test]
+    fn timeout_kills_the_group() {
+        let d = tempfile::tempdir().unwrap();
+        let p = script(d.path(), "slow.sh", "sleep 30 & sleep 30; echo never");
+        let t = std::time::Instant::now();
+        let out =
+            run_project_timeout(&[p.display().to_string()], d.path(), std::time::Duration::from_millis(400)).unwrap();
+        assert_eq!(out.status, 124);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "pipes closed: children were killed too");
+        let fast = script(d.path(), "fast.sh", "echo hi; exit 3");
+        let out =
+            run_project_timeout(&[fast.display().to_string()], d.path(), std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!((out.status, out.stdout.trim()), (3, "hi"));
     }
 
     #[test]

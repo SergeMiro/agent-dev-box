@@ -180,12 +180,34 @@ fn sig_ok(pubhex: &str, msg: &str, sighex: &str) -> bool {
     k.verify(msg.as_bytes(), &Signature::from_bytes(&sb)).is_ok()
 }
 
+/// Protected files: the fixed list plus every task contract (`tasks/*.toml`), including contracts the
+/// last signature covered that are gone now (deleting an approved contract is a change too).
+pub fn protected_files(dir: &Path, signed: Option<&BTreeMap<String, String>>) -> Vec<String> {
+    let mut out: Vec<String> = PROTECTED.iter().map(|s| s.to_string()).collect();
+    let mut tasks: Vec<String> = std::fs::read_dir(dir.join("tasks"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| n.ends_with(".toml"))
+        .map(|n| format!("tasks/{n}"))
+        .collect();
+    for k in signed.into_iter().flat_map(|m| m.keys()) {
+        if k.starts_with("tasks/") && !tasks.contains(k) {
+            tasks.push(k.clone());
+        }
+    }
+    tasks.sort();
+    out.extend(tasks);
+    out
+}
+
 /// Are the protected files exactly what a listed approver signed?
 pub fn protected_status(dir: &Path) -> Result<ProtectedStatus> {
     let Some(lock) = load_lock(dir)? else {
         return Ok(ProtectedStatus {
             approved: false,
-            changed: PROTECTED.iter().map(|s| s.to_string()).collect(),
+            changed: protected_files(dir, None),
             reason: Some("no approvals.lock: a human must run `adbox approve --protected`".into()),
         });
     };
@@ -204,10 +226,9 @@ pub fn protected_status(dir: &Path) -> Result<ProtectedStatus> {
             reason: Some("approvals.lock signature is invalid".into()),
         });
     }
-    let changed: Vec<String> = PROTECTED
-        .iter()
-        .filter(|f| lock.files.get(**f).map(String::as_str) != Some(file_hash(dir, f).as_str()))
-        .map(|s| s.to_string())
+    let changed: Vec<String> = protected_files(dir, Some(&lock.files))
+        .into_iter()
+        .filter(|f| lock.files.get(f).map(String::as_str) != Some(file_hash(dir, f).as_str()))
         .collect();
     Ok(ProtectedStatus {
         approved: changed.is_empty(),
@@ -238,7 +259,14 @@ pub fn sign_protected(dir: &Path, name: &str) -> Result<Value> {
     } else if !approvers.approvers.iter().any(|a| a.public_key == pubhex) {
         bail!("your key {} is not listed in .adbox/approvers.toml", &pubhex[..16]);
     }
-    let files: BTreeMap<String, String> = PROTECTED.iter().map(|f| (f.to_string(), file_hash(dir, f))).collect();
+    // a deleted contract is simply no longer listed once a human signs the new state
+    let files: BTreeMap<String, String> = protected_files(dir, None)
+        .into_iter()
+        .map(|f| {
+            let h = file_hash(dir, &f);
+            (f, h)
+        })
+        .collect();
     let signature = hex::encode(key.sign(files_message(&files).as_bytes()).to_bytes());
     let mut lock = load_lock(dir)?.unwrap_or_default();
     lock.files = files.clone();

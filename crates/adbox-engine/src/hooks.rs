@@ -49,6 +49,19 @@ pub fn pre_tool_use(e: &Engine, input: &Value, fetch: &dyn pkgcheck::Fetch) -> V
                 e.audit("hook.denied", json!({"tool": tool, "path": p, "reason": "protected"}));
                 return deny(r);
             }
+            // the active task's approved scope (Task Contract feeds Agent Guard)
+            if let Some((task, _, c)) = e.active_task() {
+                let abs = std::path::Path::new(p);
+                let rel = abs.strip_prefix(&e.root).unwrap_or(abs).to_string_lossy().replace('\\', "/");
+                if !p.is_empty() && !rel.starts_with('/') && !c.in_scope(&rel) {
+                    e.audit("hook.denied", json!({"tool": tool, "path": rel, "reason": "out-of-scope", "task": task}));
+                    return deny(format!(
+                        "adbox: {rel} is outside task {task}'s approved scope (allow {:?}, deny {:?}). \
+                         Ask the human to widen the contract if the change is really needed.",
+                        c.scope.allow, c.scope.deny
+                    ));
+                }
+            }
             Value::Null
         }
         "Bash" => {
@@ -101,12 +114,16 @@ pub fn pre_tool_use(e: &Engine, input: &Value, fetch: &dyn pkgcheck::Fetch) -> V
 pub fn stop(e: &Engine, _input: &Value) -> Value {
     let vm = adbox_modules::verification::Verification;
     // a disabled module is not run at all: an empty result here would wrongly close its findings
-    let fast = if e.is_enabled("verification") { Some(vm.detect(&e.ctx("verification"))) } else { None };
+    let fast = if e.is_enabled("verification") {
+        Some(vm.detect(&e.ctx_with("verification", json!({"fast": true}))))
+    } else {
+        None
+    };
     match fast {
         None => {}
         Some(fast) => match fast {
             Ok(found) => {
-                if let Ok(rep) = e.store.merge_scan("verification", found) {
+                if let Ok(rep) = e.merge("verification", found) {
                     // fast and deterministic: what this run no longer sees is closed by code, not by the agent
                     for id in rep.not_seen {
                         let integrity = e.store.get(&id).ok().flatten().is_some_and(|f| {
@@ -115,11 +132,8 @@ pub fn stop(e: &Engine, _input: &Value) -> Value {
                         if !integrity {
                             continue;
                         }
-                        let _ = e.store.record_verify(
-                            &id,
-                            false,
-                            adbox_core::Evidence::new("verify", "test-integrity re-run by the Stop hook: gone"),
-                        );
+                        let ev = adbox_core::Evidence::new("verify", "test-integrity re-run by the Stop hook: gone");
+                        let _ = e.close(&id, ev, "stop-hook:test-integrity");
                     }
                 }
             }

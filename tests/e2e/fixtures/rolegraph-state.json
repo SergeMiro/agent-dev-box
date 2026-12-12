@@ -1,0 +1,338 @@
+{
+ "version": 1,
+ "findings": [
+  {
+   "detail": "Owner check missing: user B got user A's resource.",
+   "firstSeen": "2026-01-01T00:00:00.000Z",
+   "id": "api_leak:client:DELETE:/api/users/:id",
+   "lastSeen": "2026-01-01T00:00:00.000Z",
+   "role": "client",
+   "severity": "high",
+   "source": "matrix",
+   "status": "open",
+   "title": "A second client reaches another client's resource: DELETE /api/users/3 \u2192 200",
+   "type": "api_leak",
+   "verify": {
+    "horizontal": true,
+    "kind": "matrix",
+    "method": "DELETE",
+    "path": "/api/users/:id",
+    "role": "client"
+   }
+  },
+  {
+   "detail": "Error: got 200\n\nexpect(received).toBe(expected) // Object.is equality\n\nExpected: true\nReceived: false",
+   "firstSeen": "2026-01-01T00:00:00.000Z",
+   "id": "api_leak:client:GET:/api/orders/:id",
+   "lastSeen": "2026-01-01T00:00:00.000Z",
+   "role": "client",
+   "severity": "high",
+   "source": "tests",
+   "status": "open",
+   "title": "a second client cannot reach client A's GET /api/orders/1",
+   "type": "api_leak",
+   "verify": {
+    "file": "matrix.spec.ts",
+    "kind": "test",
+    "title": "[api_leak:client:GET:/api/orders/:id] a second client cannot reach client A's GET /api/orders/1"
+   }
+  },
+  {
+   "detail": "Owner check missing: user B got user A's resource.",
+   "firstSeen": "2026-01-01T00:00:00.000Z",
+   "id": "api_leak:client:GET:/orders/:id",
+   "lastSeen": "2026-01-01T00:00:00.000Z",
+   "role": "client",
+   "severity": "high",
+   "source": "matrix",
+   "status": "open",
+   "title": "A second client reaches another client's resource: GET /orders/1 \u2192 200",
+   "type": "api_leak",
+   "verify": {
+    "horizontal": true,
+    "kind": "matrix",
+    "method": "GET",
+    "path": "/orders/:id",
+    "role": "client"
+   }
+  },
+  {
+   "detail": "Rejected values {\"customer-type\":\"Company\",\"email-invoices\":\"true\",\"companyName\":\"tg-240c99\",\"inn\":\"1234567890\"}: inn: INN is not valid: 10 digits with a correct check digit. Add a resolver (LLM) or a fixture value.",
+   "firstSeen": "2026-01-01T00:00:00.000Z",
+   "id": "blocked_form:client:/billing:form:Save billing profile#customer-type=Company",
+   "lastSeen": "2026-01-01T00:00:00.000Z",
+   "repro": [
+    {
+     "kind": "goto",
+     "url": "/billing"
+    },
+    {
+     "fields": [
+      {
+       "key": "customer-type",
+       "locator": {
+        "by": "role",
+        "name": "Customer type",
+        "value": "combobox"
+       },
+       "type": "combobox"
+      },
+      {
+       "key": "email-invoices",
+       "locator": {
+        "by": "role",
+        "name": "Email invoices",
+        "value": "switch"
+       },
+       "type": "switch"
+      },
+      {
+       "key": "companyName",
+       "locator": {
+        "by": "css",
+        "value": "main > form [name=\"companyName\"]"
+       },
+       "type": "text"
+      },
+      {
+       "key": "inn",
+       "locator": {
+        "by": "css",
+        "value": "main > form [name=\"inn\"]"
+       },
+       "type": "text"
+      }
+     ],
+     "kind": "form",
+     "locator": {
+      "by": "css",
+      "value": "main > form"
+     },
+     "values": {
+      "companyName": "tg-240c99",
+      "customer-type": "Company",
+      "email-invoices": "true",
+      "inn": "1234567890"
+     }
+    }
+   ],
+   "role": "client",
+   "severity": "medium",
+   "source": "explore",
+   "status": "open",
+   "title": "Form \"Save billing profile\" on /billing could not be submitted as client",
+   "type": "blocked_form",
+   "verify": {
+    "kind": "explore",
+    "role": "client"
+   }
+  },
+  {
+   "detail": "Replaying the saved path did not reproduce the state, even after a DB reset.",
+   "firstSeen": "2026-01-01T00:00:00.000Z",
+   "id": "limit:replay:admin:/login",
+   "lastSeen": "2026-01-01T00:00:00.000Z",
+   "repro": [
+    {
+     "kind": "goto",
+     "url": "/login"
+    }
+   ],
+   "role": "admin",
+   "severity": "medium",
+   "source": "explore",
+   "status": "fixed",
+   "title": "Cannot return to state /login (/login) as admin",
+   "type": "limit",
+   "verify": {
+    "kind": "explore",
+    "role": "admin"
+   }
+  },
+  {
+   "detail": "values {\"product\":\"Boiler service\",\"quantity\":\"0\",\"notes\":\"tg-a02b05\"}",
+   "firstSeen": "2026-01-01T00:00:00.000Z",
+   "id": "test_failure:explore:client:/orders/new:form:Place order#quantity=min(0)",
+   "lastSeen": "2026-01-01T00:00:00.000Z",
+   "repro": [
+    {
+     "kind": "goto",
+     "url": "/orders/new"
+    },
+    {
+     "fields": [
+      {
+       "key": "product",
+       "locator": {
+        "by": "css",
+        "value": "main > form [name=\"product\"]"
+       },
+       "type": "select"
+      },
+      {
+       "key": "quantity",
+       "locator": {
+        "by": "css",
+        "value": "main > form [name=\"quantity\"]"
+       },
+       "type": "number"
+      },
+      {
+       "key": "notes",
+       "locator": {
+        "by": "css",
+        "value": "main > form [name=\"notes\"]"
+       },
+       "type": "textarea"
+      }
+     ],
+     "kind": "form",
+     "locator": {
+      "by": "css",
+      "value": "main > form"
+     },
+     "values": {
+      "notes": "tg-a02b05",
+      "product": "Boiler service",
+      "quantity": "0"
+     }
+    }
+   ],
+   "role": "client",
+   "severity": "high",
+   "source": "explore",
+   "status": "open",
+   "title": "\"Place order\" on /orders/new fails for client: POST /api/orders \u2192 500",
+   "type": "test_failure",
+   "verify": {
+    "kind": "explore",
+    "role": "client"
+   }
+  },
+  {
+   "detail": "Either the permission is broken or the expectation is wrong.",
+   "firstSeen": "2026-01-01T00:00:00.000Z",
+   "id": "unexpected:matrix:admin:POST:/api/requests/:id/close",
+   "lastSeen": "2026-01-01T00:00:00.000Z",
+   "role": "admin",
+   "severity": "medium",
+   "source": "matrix",
+   "status": "fixed",
+   "title": "admin is denied POST /api/requests/:id/close (\u2192 401), expected allow (guard)",
+   "type": "unexpected",
+   "verify": {
+    "horizontal": false,
+    "kind": "matrix",
+    "method": "POST",
+    "path": "/api/requests/:id/close",
+    "role": "admin"
+   }
+  },
+  {
+   "detail": "Either the permission is broken or the expectation is wrong.",
+   "firstSeen": "2026-01-01T00:00:00.000Z",
+   "id": "unexpected:matrix:client:POST:/api/orders",
+   "lastSeen": "2026-01-01T00:00:00.000Z",
+   "role": "client",
+   "severity": "medium",
+   "source": "matrix",
+   "status": "fixed",
+   "title": "client is denied POST /api/orders (\u2192 401), expected allow (guard)",
+   "type": "unexpected",
+   "verify": {
+    "horizontal": false,
+    "kind": "matrix",
+    "method": "POST",
+    "path": "/api/orders",
+    "role": "client"
+   }
+  },
+  {
+   "detail": "Either the permission is broken or the expectation is wrong.",
+   "firstSeen": "2026-01-01T00:00:00.000Z",
+   "id": "unexpected:matrix:client:POST:/api/requests",
+   "lastSeen": "2026-01-01T00:00:00.000Z",
+   "role": "client",
+   "severity": "medium",
+   "source": "matrix",
+   "status": "fixed",
+   "title": "client is denied POST /api/requests (\u2192 401), expected allow (guard)",
+   "type": "unexpected",
+   "verify": {
+    "horizontal": false,
+    "kind": "matrix",
+    "method": "POST",
+    "path": "/api/requests",
+    "role": "client"
+   }
+  },
+  {
+   "detail": "Either the permission is broken or the expectation is wrong.",
+   "firstSeen": "2026-01-01T00:00:00.000Z",
+   "id": "unexpected:matrix:client:PUT:/api/billing",
+   "lastSeen": "2026-01-01T00:00:00.000Z",
+   "role": "client",
+   "severity": "medium",
+   "source": "matrix",
+   "status": "fixed",
+   "title": "client is denied PUT /api/billing (\u2192 401), expected allow (guard)",
+   "type": "unexpected",
+   "verify": {
+    "horizontal": false,
+    "kind": "matrix",
+    "method": "PUT",
+    "path": "/api/billing",
+    "role": "client"
+   }
+  },
+  {
+   "detail": "Either the permission is broken or the expectation is wrong.",
+   "firstSeen": "2026-01-01T00:00:00.000Z",
+   "id": "unexpected:matrix:technician:POST:/api/requests/:id/take",
+   "lastSeen": "2026-01-01T00:00:00.000Z",
+   "role": "technician",
+   "severity": "medium",
+   "source": "matrix",
+   "status": "fixed",
+   "title": "technician is denied POST /api/requests/:id/take (\u2192 401), expected allow (guard)",
+   "type": "unexpected",
+   "verify": {
+    "horizontal": false,
+    "kind": "matrix",
+    "method": "POST",
+    "path": "/api/requests/:id/take",
+    "role": "technician"
+   }
+  },
+  {
+   "detail": "The UI offers an action the role is not allowed to perform. Hide it or grant the permission.",
+   "firstSeen": "2026-01-01T00:00:00.000Z",
+   "id": "unexpected:ui:technician:button:Export",
+   "lastSeen": "2026-01-01T00:00:00.000Z",
+   "repro": [
+    {
+     "kind": "goto",
+     "url": "/requests"
+    },
+    {
+     "kind": "click",
+     "locator": {
+      "by": "role",
+      "name": "Export",
+      "value": "button"
+     }
+    }
+   ],
+   "role": "technician",
+   "severity": "medium",
+   "source": "explore",
+   "status": "open",
+   "title": "technician sees \"Export\" on /requests, but its API GET /api/requests/export is denied to technician (\u2192 403)",
+   "type": "unexpected",
+   "verify": {
+    "kind": "explore",
+    "role": "technician"
+   }
+  }
+ ]
+}

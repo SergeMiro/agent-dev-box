@@ -35,6 +35,8 @@ pub struct GateReport {
     pub disabled: usize,
     pub pending_approvals: Vec<Value>,
     pub protected: approvals::ProtectedStatus,
+    /// findings.json compared with the journal (see ledger).
+    pub proof: crate::ledger::ProofCheck,
     pub notes: Vec<String>,
 }
 
@@ -66,6 +68,7 @@ pub fn gate(e: &Engine) -> Result<GateReport> {
         pending_approvals: vec![],
         notes: vec![],
         protected,
+        proof: e.proof_check()?,
     };
     if !r.protected.approved {
         r.notes.push(format!(
@@ -99,13 +102,64 @@ pub fn gate(e: &Engine) -> Result<GateReport> {
     if r.disabled > 0 {
         r.notes.push(format!("{} open finding(s) belong to disabled modules and are not counted", r.disabled));
     }
+    // the state only counts where the journal agrees with it
+    let all = e.store.findings()?;
+    for id in r.proof.unproven_closures.clone() {
+        let mut it = match all.iter().find(|f| f.id == id) {
+            Some(f) => item(e, f, None),
+            None => continue,
+        };
+        it.title = format!("marked fixed without a journalled check: {}", it.title);
+        it.exhausted = false;
+        r.blocking.push(it);
+    }
+    for id in r.proof.vanished.clone() {
+        r.blocking.push(GateItem {
+            id: id.clone(),
+            module: "core".into(),
+            rule: "finding-vanished".into(),
+            severity: "high".into(),
+            title: format!("finding {id} was opened by a check and then removed from the state"),
+            waiver: None,
+            exhausted: false,
+        });
+    }
+    if !r.proof.unproven_closures.is_empty() || !r.proof.vanished.is_empty() {
+        r.notes.push(
+            "findings.json disagrees with the journal: closures need `adbox verify --id`, never an edit of the state"
+                .into(),
+        );
+    }
+    if r.proof.task_state_mismatch {
+        r.blocking.push(GateItem {
+            id: "core-task-state".into(),
+            module: "core".into(),
+            rule: "task-state-mismatch".into(),
+            severity: "high".into(),
+            title: "state/task.json differs from the journalled task-start/stop: use `adbox task-start`".into(),
+            waiver: None,
+            exhausted: false,
+        });
+    }
+    if !r.proof.journal_ok {
+        r.notes.push("the journal's hash chain is broken (`adbox audit --verify`): a human has to look".into());
+    }
     r.pending_approvals = approvals::pending(e)?.into_iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
 
     let all_exhausted = !r.blocking.is_empty() && r.blocking.iter().all(|i| i.exhausted);
-    if !r.blocking.is_empty() && !all_exhausted {
+    if !r.proof.journal_ok {
+        // a rewritten journal makes every other answer untrustworthy: that is for a human
+        r.verdict = "human";
+        r.exit_code = exit::HUMAN;
+    } else if !r.blocking.is_empty() && !all_exhausted {
         r.verdict = "fail";
         r.exit_code = exit::FINDINGS;
-    } else if all_exhausted || !r.ask.is_empty() || !r.pending_approvals.is_empty() || !r.protected.approved {
+    } else if all_exhausted
+        || !r.proof.journal_ok
+        || !r.ask.is_empty()
+        || !r.pending_approvals.is_empty()
+        || !r.protected.approved
+    {
         r.verdict = "human";
         r.exit_code = exit::HUMAN;
         if all_exhausted {

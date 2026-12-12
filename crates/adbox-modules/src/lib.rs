@@ -1,18 +1,27 @@
 //! Built-in modules. Each implements the four verbs of `adbox_core::Module`.
 
+pub mod access;
+pub mod deep;
 pub mod install;
 pub mod pkgcheck;
 pub mod project;
 pub mod sarif;
 pub mod secrets;
 pub mod supply_chain;
+pub mod task_contract;
 pub mod verification;
 
 use adbox_core::Module;
 
 /// All built-in modules, in a fixed order.
 pub fn builtin() -> Vec<Box<dyn Module>> {
-    vec![Box::new(supply_chain::SupplyChain), Box::new(secrets::Secrets), Box::new(verification::Verification)]
+    vec![
+        Box::new(supply_chain::SupplyChain),
+        Box::new(secrets::Secrets),
+        Box::new(verification::Verification),
+        Box::new(task_contract::TaskContract),
+        Box::new(access::Access),
+    ]
 }
 
 /// Path relative to root, with forward slashes.

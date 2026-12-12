@@ -8,6 +8,7 @@ pub mod fixloop;
 pub mod gate;
 pub mod hooks;
 pub mod init;
+pub mod ledger;
 pub mod registry;
 
 pub use engine::{agent_env, Engine};

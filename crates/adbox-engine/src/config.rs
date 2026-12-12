@@ -21,7 +21,7 @@ pub struct ModulesCfg {
 }
 
 fn all_modules() -> Vec<String> {
-    vec!["supply-chain".into(), "secrets".into(), "verification".into()]
+    vec!["supply-chain".into(), "secrets".into(), "verification".into(), "task-contract".into(), "access".into()]
 }
 
 impl Default for ModulesCfg {

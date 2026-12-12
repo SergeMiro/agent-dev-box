@@ -52,6 +52,8 @@ jobs:
         run: bash tests/e2e/stage1-mvp.sh
       - name: e2e modules (each alone, on and off)
         run: bash tests/e2e/modules.sh
+      - name: "e2e stage 2: verification, task contracts, RoleGraph adapter"
+        run: bash tests/e2e/stage2-verification.sh
 
       - name: adbox gate on adbox itself
         run: |

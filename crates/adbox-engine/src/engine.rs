@@ -45,6 +45,8 @@ pub struct Engine {
     pub runner: Runner,
     pub modules: Vec<Box<dyn Module>>,
     pub project: ProjectModel,
+    /// Project test run, at most once per engine (see ledger).
+    pub tests_cache: std::sync::OnceLock<Option<crate::ledger::TestsResult>>,
 }
 
 impl Engine {
@@ -64,7 +66,18 @@ impl Engine {
         let store = Store::open(&dir)?;
         let runner = Runner::new(ToolsLock::load(&dir.join("tools.lock"))?, config.runner.require_pins);
         let project = project::detect(&root);
-        Ok(Self { root, dir, config, policy, waivers, store, runner, modules: adbox_modules::builtin(), project })
+        Ok(Self {
+            root,
+            dir,
+            config,
+            policy,
+            waivers,
+            store,
+            runner,
+            modules: adbox_modules::builtin(),
+            project,
+            tests_cache: Default::default(),
+        })
     }
 
     /// An enabled built-in module. A disabled module does nothing: no scan, verify, fix or hook.
@@ -125,12 +138,44 @@ impl Engine {
                 cfg["test_command"] = json!(t);
             }
         }
+        if module == "task-contract" {
+            if let Some((id, base, c)) = self.active_task() {
+                cfg["task"] = json!({"id": id, "base": base, "contract": adbox_modules::task_contract::to_value(&c)});
+            }
+        }
+        if module == "verification" {
+            // the approved contract raises the bar; it never lowers what config.toml asks for
+            if let Some((_, _, c)) = self.active_task() {
+                if let Some(min) = c.done.diff_coverage {
+                    let cur = cfg.get("diff_coverage_min").and_then(|v| v.as_u64()).unwrap_or(0);
+                    cfg["diff_coverage_min"] = json!(cur.max(min as u64));
+                }
+                if c.done.mutation {
+                    cfg["mutation"] = json!(true);
+                }
+                if let Some(n) = c.done.flaky_runs {
+                    let cur = cfg.get("flaky_runs").and_then(|v| v.as_u64()).unwrap_or(0);
+                    cfg["flaky_runs"] = json!(cur.max(n as u64));
+                }
+            }
+        }
         if let Value::Object(m) = extra {
             for (k, v) in m {
                 cfg[k] = v;
             }
         }
         Ctx { root: &self.root, runner: &self.runner, config: cfg, evidence_dir: self.store.evidence_dir() }
+    }
+
+    /// The task being worked on: `(id, base commit, approved-or-not contract)`.
+    /// Whether the contract is signed is the gate's business (it is a protected file).
+    pub fn active_task(&self) -> Option<(String, String, adbox_modules::task_contract::Contract)> {
+        let st: Value = self.store.read_json("task.json").ok()?;
+        let id = st.get("id")?.as_str()?.to_string();
+        let base = st.get("base")?.as_str()?.to_string();
+        let c =
+            adbox_modules::task_contract::Contract::load(&self.dir.join("tasks").join(format!("{id}.toml"))).ok()?;
+        Some((id, base, c))
     }
 
     pub fn audit(&self, event: &str, data: Value) {

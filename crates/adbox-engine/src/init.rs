@@ -29,6 +29,17 @@ min_severity = "high"
 mode = "shadow"        # switch to enforce once the shadow findings look right
 min_severity = "high"
 
+[rules.task-contract]
+mode = "enforce"       # the contract is human-approved: what it demands blocks
+min_severity = "medium"
+
+[rules."task-contract/criterion-unchecked"]
+mode = "ask"           # no command checks it: a human confirms
+
+[rules.access]
+mode = "enforce"       # RoleGraph findings are reproduced requests, not guesses
+min_severity = "medium"
+
 # Who may do what. Anything not listed: risk class decides (high = human).
 [actions]
 "pr.create" = "agent"
@@ -68,7 +79,7 @@ fn config(root: &Path) -> String {
 {test}
 
 [modules]
-enabled = ["supply-chain", "secrets", "verification"]
+enabled = ["supply-chain", "secrets", "verification", "task-contract", "access"]
 
 [agent]
 # Headless agent for fixes without a deterministic plan. The task prompt is the last argument.
