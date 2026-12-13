@@ -101,7 +101,7 @@ pub fn commands() -> Vec<CommandSpec> {
             true,
             false,
             vec![
-                a("agent", Str, false, "agent to configure (claude)"),
+                a("agent", Str, false, "agent to configure: claude, codex or opencode"),
                 a("bin", Str, false, "adbox binary path used in hooks"),
             ],
             h_agent_install,

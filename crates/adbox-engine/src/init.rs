@@ -4,7 +4,7 @@ use crate::approvals;
 use crate::engine::{agent_env, DIR};
 use adbox_modules::project;
 use adbox_runner::{pin, ToolsLock};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::IsTerminal;
 use std::path::Path;
@@ -208,18 +208,27 @@ fn merge(dst: &mut Value, src: Value) {
 
 /// Install hooks and the MCP server for a coding agent. Existing settings are kept.
 pub fn agent_install(root: &Path, agent: &str, bin: &str) -> Result<Value> {
-    anyhow::ensure!(agent == "claude", "only `claude` is supported in this version (codex and opencode come next)");
-    let settings_path = root.join(".claude/settings.json");
-    std::fs::create_dir_all(root.join(".claude"))?;
-    let mut settings: Value = std::fs::read_to_string(&settings_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({}));
-    let ours = |sub: &str| json!({"type": "command", "command": format!("{bin} hook {sub}")});
+    match agent {
+        "claude" => install_claude(root, bin),
+        "codex" => install_codex(root, bin),
+        "opencode" => install_opencode(root, bin),
+        other => anyhow::bail!("unknown agent `{other}`: claude, codex or opencode"),
+    }
+}
+
+fn read_json(p: &Path) -> Result<Value> {
+    match std::fs::read_to_string(p) {
+        Ok(s) => serde_json::from_str(&s)
+            .with_context(|| format!("{} is not plain JSON (comments?); add adbox to it by hand", p.display())),
+        Err(_) => Ok(json!({})),
+    }
+}
+
+/// Claude Code's hook list format, also read by Codex: our entries replace earlier adbox ones, others stay.
+fn add_hooks(settings: &mut Value, bin: &str, pre_matcher: Option<&str>) {
+    let ours = |sub: &str| json!({"type": "command", "command": format!("{bin} hook {sub}"), "timeout": 120});
     let hooks = settings.as_object_mut().unwrap().entry("hooks").or_insert_with(|| json!({}));
-    for (event, matcher, sub) in
-        [("PreToolUse", Some("Bash|Write|Edit|MultiEdit|NotebookEdit"), "pre-tool-use"), ("Stop", None, "stop")]
-    {
+    for (event, matcher, sub) in [("PreToolUse", pre_matcher, "pre-tool-use"), ("Stop", None, "stop")] {
         let list = hooks.as_object_mut().unwrap().entry(event).or_insert_with(|| json!([]));
         let arr = list.as_array_mut().unwrap();
         arr.retain(|h| !h.to_string().contains(" hook pre-tool-use") && !h.to_string().contains(" hook stop"));
@@ -229,6 +238,85 @@ pub fn agent_install(root: &Path, agent: &str, bin: &str) -> Result<Value> {
         }
         arr.push(entry);
     }
+}
+
+/// Codex: `.codex/hooks.json` (same format as Claude Code) and the MCP server in `.codex/config.toml`.
+/// Codex loads both only for a trusted project and runs a new hook only after a human reviews it
+/// (`/hooks` in the TUI): adbox cannot and should not approve itself.
+fn install_codex(root: &Path, bin: &str) -> Result<Value> {
+    let dir = root.join(".codex");
+    std::fs::create_dir_all(&dir)?;
+    let hooks_path = dir.join("hooks.json");
+    let mut hooks = read_json(&hooks_path)?;
+    // no matcher: Codex names its tools differently by version (Bash, exec_command, apply_patch)
+    add_hooks(&mut hooks, bin, None);
+    std::fs::write(&hooks_path, serde_json::to_string_pretty(&hooks)? + "\n")?;
+
+    let cfg_path = dir.join("config.toml");
+    let text = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+    let mut doc: toml::Table = text.parse().with_context(|| format!("{} is not valid TOML", cfg_path.display()))?;
+    let want: toml::Value = toml::Value::Table(
+        [
+            ("command".to_string(), toml::Value::String(bin.to_string())),
+            ("args".to_string(), toml::Value::Array(vec![toml::Value::String("mcp".into())])),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let have = doc.get("mcp_servers").and_then(|m| m.get("adbox")).cloned();
+    if have.is_none() {
+        // append, so the human's comments and layout stay
+        let mut t = text.clone();
+        if !t.is_empty() && !t.ends_with('\n') {
+            t.push('\n');
+        }
+        t.push_str(&format!(
+            "\n[mcp_servers.adbox]\ncommand = {}\nargs = [\"mcp\"]\n",
+            toml::Value::String(bin.into())
+        ));
+        std::fs::write(&cfg_path, t)?;
+    } else if have.as_ref() != Some(&want) {
+        doc.entry("mcp_servers")
+            .or_insert_with(|| toml::Value::Table(Default::default()))
+            .as_table_mut()
+            .context("mcp_servers is not a table")?
+            .insert("adbox".into(), want);
+        std::fs::write(&cfg_path, toml::to_string(&doc)?)?;
+    }
+    Ok(json!({"agent": "codex", "hooks": hooks_path.display().to_string(), "mcp": cfg_path.display().to_string(),
+              "next": "Trust the project in Codex, then review and enable the two adbox hooks with /hooks. \
+                       Codex does not run an unreviewed hook, and adbox does not mark its own hooks as trusted."}))
+}
+
+const OPENCODE_PLUGIN: &str = include_str!("../assets/opencode-plugin.js");
+
+/// OpenCode: a plugin in `.opencode/plugins/adbox.js` that feeds `tool.execute.before` to
+/// `adbox hook pre-tool-use` (throwing blocks the tool) and `session.idle` to `adbox hook stop`
+/// (a failed gate is sent back to the session as the next prompt), plus the MCP server in `opencode.json`.
+fn install_opencode(root: &Path, bin: &str) -> Result<Value> {
+    let pdir = root.join(".opencode/plugins");
+    std::fs::create_dir_all(&pdir)?;
+    let plugin = pdir.join("adbox.js");
+    std::fs::write(&plugin, OPENCODE_PLUGIN.replace("__ADBOX_BIN__", &serde_json::to_string(bin)?))?;
+    let cfg_path = root.join("opencode.json");
+    let mut cfg = read_json(&cfg_path)?;
+    if cfg.get("$schema").is_none() {
+        cfg["$schema"] = json!("https://opencode.ai/config.json");
+    }
+    merge(&mut cfg, json!({"mcp": {"adbox": {"type": "local", "command": [bin, "mcp"], "enabled": true}}}));
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)? + "\n")?;
+    Ok(json!({"agent": "opencode", "plugin": plugin.display().to_string(), "mcp": cfg_path.display().to_string(),
+              "hooks": ["tool.execute.before: adbox hook pre-tool-use", "session.idle: adbox hook stop"]}))
+}
+
+fn install_claude(root: &Path, bin: &str) -> Result<Value> {
+    let settings_path = root.join(".claude/settings.json");
+    std::fs::create_dir_all(root.join(".claude"))?;
+    let mut settings: Value = std::fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    add_hooks(&mut settings, bin, Some("Bash|Write|Edit|MultiEdit|NotebookEdit"));
     std::fs::write(&settings_path, serde_json::to_string_pretty(&settings)? + "\n")?;
 
     let mcp_path = root.join(".mcp.json");
@@ -238,6 +326,8 @@ pub fn agent_install(root: &Path, agent: &str, bin: &str) -> Result<Value> {
         .unwrap_or_else(|| json!({}));
     merge(&mut mcp, json!({"mcpServers": {"adbox": {"command": bin, "args": ["mcp"]}}}));
     std::fs::write(&mcp_path, serde_json::to_string_pretty(&mcp)? + "\n")?;
-    Ok(json!({"agent": agent, "settings": settings_path.display().to_string(), "mcp": mcp_path.display().to_string(),
-              "hooks": ["PreToolUse: adbox hook pre-tool-use", "Stop: adbox hook stop"]}))
+    Ok(
+        json!({"agent": "claude", "settings": settings_path.display().to_string(), "mcp": mcp_path.display().to_string(),
+              "hooks": ["PreToolUse: adbox hook pre-tool-use", "Stop: adbox hook stop"]}),
+    )
 }

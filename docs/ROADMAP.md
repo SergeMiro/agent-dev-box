@@ -115,8 +115,11 @@ and an unrelated feature. `tests/e2e/stage4-delivery.sh`:
 Not done in phase 4, although the Delivery and Runtime rows name them: CI health, migration safety,
 rollout strategies (canary, blue-green), infra drift, SLOs, performance and cost; OTLP protobuf.
 
-Not in the MVP: Codex and OpenCode adapters,
-reachability, licenses, containers, SAST/DAST, mutation testing, coverage.
+Codex and OpenCode adapters: done after phase 4, `tests/e2e/agents.sh`. Not live-tested on the build
+server: its Codex login had expired and its OpenCode (1.16) could not reach a model; both are
+exercised through their installed hook commands and the plugin loaded in node.
+
+Not in the MVP: reachability, licenses, containers, SAST/DAST, mutation testing, coverage.
 
 ## Decisions taken in this first version
 

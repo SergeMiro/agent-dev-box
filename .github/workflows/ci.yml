@@ -65,6 +65,9 @@ jobs:
           echo "landlock ABI: $(python3 -c 'import ctypes; print(ctypes.CDLL(None).syscall(444, None, 0, 1))')"
           bash tests/e2e/stage3-protection.sh
 
+      - name: "e2e agents: Claude Code, Codex and OpenCode adapters"
+        run: bash tests/e2e/agents.sh
+
       - name: "e2e stage 4: test environments, OTLP intake, runtime error to PR, rollback"
         run: bash tests/e2e/stage4-delivery.sh
 

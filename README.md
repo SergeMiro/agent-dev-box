@@ -13,7 +13,7 @@ adbox init                     # connect a repository (no project code is change
 adbox scan                     # run the modules, record findings
 adbox gate                     # 0 clean · 1 open findings · 2 run error · 3 a human must decide
 adbox fix --id sc-3f1a… --pr   # vulnerable dependency → branch → tests → verified commit → PR
-adbox agent-install --agent claude   # Stop hook, PreToolUse hook, MCP server
+adbox agent-install --agent claude   # Stop hook, PreToolUse hook, MCP server (also: codex, opencode)
 adbox gate --recheck           # re-run every module first: trust no stored state
 adbox task-new --id T-1 --title "..."   # draft a task contract; a human fills it in and signs
 adbox task-start --id T-1      # its acceptance checks and scope become the definition of done
@@ -76,7 +76,7 @@ adbox serve                    # web panel on 127.0.0.1, prints the URL with a o
 | **AI Security:** ShieldTrail adapter (completed attack chains, alerts, policy regressions on replay) | done |
 | **Test environments:** `adbox env up/down/status/rollback`, one worktree per deployed commit, optional release gate | done |
 | **Runtime:** OTLP/HTTP JSON intake; an error becomes a finding with trace, request, stack and the causing commit (`git blame` at the deployed commit); fix = revert, verified by replaying the request | done |
-| Codex and OpenCode adapters | next |
+| **Codex and OpenCode adapters:** same guard and gate; Codex via `.codex/hooks.json` + MCP in `.codex/config.toml`, OpenCode via a plugin (`tool.execute.before`, `session.idle`) + MCP in `opencode.json` | done |
 | macOS sandbox (Seatbelt) | later |
 | Cedar policies, WASM module host | later |
 
@@ -155,6 +155,21 @@ $ adbox env rollback                 # meanwhile, the previous deploy
 `[delivery.envs.<name>]` in `config.toml` says how to start the app (`start`, `ready`, `setup`).
 `tests/e2e/stage4-delivery.sh` runs it end to end on a real node app.
 
+## Codex and OpenCode
+
+`adbox agent-install --agent codex` writes `.codex/hooks.json` (Codex reads the Claude Code hook format)
+and adds the MCP server to `.codex/config.toml`, keeping what is there. Codex runs a project's hooks
+only when the project is trusted and a human has reviewed the hooks (`/hooks`); adbox does not mark
+its own hooks as trusted. `apply_patch` is checked file by file, including `*** Move to:` targets.
+
+`adbox agent-install --agent opencode` writes `.opencode/plugins/adbox.js` and adds the MCP server to
+`opencode.json`. The plugin passes every tool call to `adbox hook pre-tool-use` (a denial throws, so the
+tool does not run; if adbox cannot answer, the call is blocked too), and when the session goes idle it
+runs `adbox hook stop`: a failing gate is sent back to the session as its next prompt.
+
+`tests/e2e/agents.sh` runs the installed hook commands with each agent's payloads and loads the
+OpenCode plugin in node. `OPENCODE_LIVE=1` adds a real OpenCode session.
+
 ## Task contracts
 
 `.adbox/tasks/<id>.toml` holds the goal, acceptance criteria (each with a `check` command), the
@@ -230,6 +245,7 @@ bash tests/e2e/stage1-mvp.sh        # the seven MVP acceptance criteria and the 
 bash tests/e2e/modules.sh           # every module alone, then switched on and off in combinations
 bash tests/e2e/stage2-verification.sh   # phase 2: exit criterion, contracts, coverage, mutation, RoleGraph
 bash tests/e2e/stage3-protection.sh     # phase 3: the attack through issue text, kill switch, probes, SAST, ShieldTrail
+bash tests/e2e/agents.sh                # Claude Code, Codex and OpenCode adapters
 bash tests/e2e/stage4-delivery.sh       # phase 4: runtime error in a test environment → PR with trace and causing commit
 ```
 
