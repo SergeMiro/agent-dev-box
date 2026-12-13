@@ -1,11 +1,13 @@
 //! Built-in modules. Each implements the four verbs of `adbox_core::Module`.
 
 pub mod access;
+pub mod agent_config;
 pub mod agent_guard;
 pub mod ai_security;
 pub mod code_health;
 pub mod deep;
 pub mod install;
+pub mod migrations;
 pub mod otlp;
 pub mod pkgcheck;
 pub mod project;

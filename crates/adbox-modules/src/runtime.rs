@@ -395,6 +395,28 @@ fn state_dir(ctx: &Ctx) -> PathBuf {
         .unwrap_or_else(|| ctx.evidence_dir.parent().unwrap_or(&ctx.evidence_dir).to_path_buf())
 }
 
+fn migration_findings(ctx: &Ctx) -> Vec<Finding> {
+    if !ctx.cfg_bool("migrations", true) {
+        return vec![];
+    }
+    let extra: Vec<String> = ctx.config["migration_paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let mut out = crate::migrations::detect(
+        ctx.root,
+        ctx.cfg_str("base").as_deref(),
+        &extra,
+        ctx.cfg_bool("migrations_all", false),
+    );
+    for f in &mut out {
+        f.evidence.push(Evidence::new("migration-check", f.message.clone()));
+    }
+    out
+}
+
 impl Module for Runtime {
     fn manifest(&self) -> Manifest {
         Manifest {
@@ -408,7 +430,9 @@ impl Module for Runtime {
                 hosts: vec!["127.0.0.1".into()],
                 tools: vec!["git".into()],
             },
-            rules: vec!["runtime-error".into()],
+            rules: std::iter::once("runtime-error".to_string())
+                .chain(crate::migrations::RULES.iter().map(|r| r.to_string()))
+                .collect(),
         }
     }
 
@@ -421,7 +445,9 @@ impl Module for Runtime {
             entry.0 = e;
             entry.1 += 1;
         }
-        Ok(by_fp.into_values().map(|(e, n)| to_finding(ctx.root, &e, n)).collect())
+        let mut out: Vec<Finding> = by_fp.into_values().map(|(e, n)| to_finding(ctx.root, &e, n)).collect();
+        out.extend(migration_findings(ctx));
+        Ok(out)
     }
 
     fn verify_by_detect(&self) -> bool {
@@ -430,6 +456,16 @@ impl Module for Runtime {
 
     /// Start the app from the working tree, replay the request that failed, watch response and telemetry.
     fn verify(&self, ctx: &Ctx, f: &Finding) -> Result<VerifyOutcome> {
+        if f.data["kind"] == "migration" {
+            let found = migration_findings(ctx);
+            let still_present = found.iter().any(|x| x.id == f.id);
+            let summary = format!(
+                "re-read the changed migrations: {} ({} migration finding(s) now)",
+                if still_present { "the statement is still there" } else { "the statement is gone" },
+                found.len()
+            );
+            return Ok(VerifyOutcome { still_present, evidence: Evidence::new("migration-check", summary) });
+        }
         let ev: ErrorEvent = serde_json::from_value(f.data["event"].clone()).context("not a runtime finding")?;
         if ev.target.is_empty() {
             bail!("the error has no request to replay (no url.path / http.target): verify it by hand");
@@ -469,6 +505,20 @@ impl Module for Runtime {
     }
 
     fn plan_fix(&self, ctx: &Ctx, f: &Finding) -> Result<FixPlan> {
+        if f.data["kind"] == "migration" {
+            let path = f.location.as_ref().map(|l| l.path.clone()).unwrap_or_default();
+            return Ok(FixPlan {
+                finding_id: f.id.clone(),
+                summary: format!("make {} safe to roll out", path),
+                risk: RiskClass::High,
+                files: vec![path],
+                steps: vec![],
+                agent_prompt: crate::migrations::fix_prompt(f),
+                human_steps: vec![
+                    "A destructive schema change that is really wanted: accept it with a reason (human).".into(),
+                ],
+            });
+        }
         let cause = &f.data["cause"];
         let sha = cause["sha"].as_str().filter(|_| cause["root_commit"] != true);
         let prompt = format!(
@@ -509,6 +559,15 @@ impl Module for Runtime {
     }
 
     fn prevent(&self, _ctx: &Ctx, f: &Finding) -> Result<Prevention> {
+        if f.data["kind"] == "migration" {
+            return Ok(Prevention {
+                kind: "policy".into(),
+                summary:
+                    "Keep runtime enabled: every changed migration is re-read on each scan, and destructive steps block"
+                        .into(),
+                content: Some(format!("[rules.\"runtime/{}\"]\nmode = \"enforce\"\n", f.rule)),
+            });
+        }
         let ev = &f.data["event"];
         Ok(Prevention {
             kind: "test".into(),

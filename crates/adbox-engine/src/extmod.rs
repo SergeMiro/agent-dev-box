@@ -31,6 +31,12 @@ pub struct Entry {
     pub url: String,
     pub publisher: String,
     pub signature: String,
+    /// Copied from the manifest at publish time to find providers without downloading. Not signed:
+    /// the downloaded binary's own manifest is checked again before anything is installed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provides: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -272,7 +278,8 @@ fn install_entry(e: &Engine, url: &str, ent: &Entry) -> Result<Value> {
     lock.modules.sort_by(|a, b| a.id.cmp(&b.id));
     lock.removed.retain(|r| *r != man.id);
     save_lock(e, &lock)?;
-    let mut enabled = e.config.modules.enabled.clone();
+    // read from disk, not e.config: a dependency installed a moment ago in this run is already enabled there
+    let mut enabled = crate::config::Config::load(&e.dir.join("config.toml"))?.modules.enabled;
     if !enabled.contains(&man.id) {
         enabled.push(man.id.clone());
         crate::config::write_enabled(&e.dir.join("config.toml"), &enabled)?;
@@ -281,19 +288,107 @@ fn install_entry(e: &Engine, url: &str, ent: &Entry) -> Result<Value> {
         "module.installed",
         json!({"id": man.id, "version": man.version, "from": prev, "publisher": ent.publisher}),
     );
-    Ok(
-        json!({"id": man.id, "version": man.version, "previous": prev, "permissions": man.permissions, "rules": man.rules}),
-    )
+    Ok(json!({"id": man.id, "version": man.version, "previous": prev, "permissions": man.permissions,
+              "rules": man.rules, "provides": man.provides, "requires": man.requires}))
 }
 
 const REVIEW: &str = "A human reviews the module's permissions and rules, then runs `adbox approve --protected`; \
                       until then the gate exits 3.";
 
+/// Capabilities the project has now: enabled built-ins and installed third-party modules.
+fn provided_now(e: &Engine) -> Vec<(String, String)> {
+    e.enabled()
+        .iter()
+        .flat_map(|m| {
+            let man = m.manifest();
+            man.provides.into_iter().map(move |p| (p, man.id.clone()))
+        })
+        .collect()
+}
+
+/// `ent` and, before it, whatever it requires that the project does not have yet, from the same
+/// registry (trusted, signed). A requirement only a disabled built-in provides is an error that names it.
+fn plan_install(
+    i: &Index,
+    ent: Entry,
+    trusted: &[String],
+    have: &mut Vec<String>,
+    stack: &mut Vec<String>,
+    out: &mut Vec<Entry>,
+) -> Result<()> {
+    if stack.contains(&ent.id) {
+        bail!("dependency cycle: {} -> {}", stack.join(" -> "), ent.id);
+    }
+    stack.push(ent.id.clone());
+    for r in &ent.requires {
+        if have.contains(r) || out.iter().any(|o| o.provides.contains(r)) {
+            continue;
+        }
+        if let Some(b) = adbox_modules::builtin().iter().map(|m| m.manifest()).find(|m| m.provides.contains(r)) {
+            bail!(
+                "{} requires `{r}`, which the built-in module {} provides, but it is disabled. Enable it first: \
+                 `adbox module --enable {}` (a human signs it).",
+                ent.id,
+                b.id,
+                b.id
+            );
+        }
+        // the newest trusted provider, by id, so `resolve` applies the same checks as a direct add
+        let mut ids: Vec<&Entry> =
+            i.modules.iter().filter(|m| m.provides.contains(r) && trusted.contains(&m.publisher)).collect();
+        ids.sort_by(|a, b| version_cmp(&b.version, &a.version));
+        let Some(p) = ids.first() else {
+            bail!("{} requires `{r}`: nothing installed, built in or in the registry (from a trusted publisher) provides it", ent.id);
+        };
+        let dep = resolve(i, &p.id, None, trusted)?;
+        plan_install(i, dep, trusted, have, stack, out)?;
+    }
+    stack.pop();
+    have.extend(ent.provides.iter().cloned());
+    if !out.iter().any(|o| o.id == ent.id) {
+        out.push(ent);
+    }
+    Ok(())
+}
+
 pub fn add(e: &Engine, id: &str, version: Option<&str>, registry: Option<&str>) -> Result<Value> {
     let (url, trusted) = registry_cfg(e, registry)?;
-    let ent = resolve(&index(&url)?, id, version, &trusted)?;
-    let r = install_entry(e, &url, &ent)?;
-    Ok(json!({"installed": r, "next": REVIEW}))
+    let i = index(&url)?;
+    let ent = resolve(&i, id, version, &trusted)?;
+    let mut have: Vec<String> = provided_now(e).into_iter().map(|(p, _)| p).collect();
+    let mut plan = vec![];
+    plan_install(&i, ent, &trusted, &mut have, &mut vec![], &mut plan)?;
+    let mut deps = vec![];
+    let mut main = Value::Null;
+    for ent in &plan {
+        let r = install_entry(e, &url, ent)?;
+        // the binary's own manifest must really provide what the index promised
+        if let Some(missing) =
+            ent.provides.iter().find(|p| !r["provides"].as_array().is_some_and(|a| a.iter().any(|x| x == *p)))
+        {
+            bail!("{} {} does not provide `{missing}` although the index says so", ent.id, ent.version);
+        }
+        if ent.id == id {
+            main = r;
+        } else {
+            deps.push(r);
+        }
+    }
+    Ok(json!({"installed": main, "dependencies": deps, "next": REVIEW}))
+}
+
+/// Errors for enabled third-party modules whose `requires` no other enabled module provides.
+pub fn unmet_requires(modules: &[Box<dyn adbox_core::Module>], builtin: &[String], enabled: &[String]) -> Vec<String> {
+    let on: Vec<Manifest> = modules.iter().map(|m| m.manifest()).filter(|m| enabled.contains(&m.id)).collect();
+    let mut out = vec![];
+    for m in on.iter().filter(|m| !builtin.contains(&m.id)) {
+        for r in &m.requires {
+            if !on.iter().any(|o| o.id != m.id && o.provides.contains(r)) {
+                out.push(format!("{}: requires `{r}`, which no enabled module provides", m.id));
+            }
+        }
+    }
+    out
 }
 
 pub fn update(e: &Engine, id: Option<&str>, registry: Option<&str>) -> Result<Value> {
@@ -320,6 +415,24 @@ pub fn update(e: &Engine, id: Option<&str>, registry: Option<&str>) -> Result<Va
 pub fn remove(e: &Engine, id: &str) -> Result<Value> {
     let mut lock = load_lock(&e.dir);
     anyhow::ensure!(lock.modules.iter().any(|l| l.id == id), "{id} is not an installed third-party module");
+    // refuse to pull a capability from under another installed module
+    let man_of = |m: &str| -> Option<Manifest> {
+        serde_json::from_slice(&std::fs::read(e.dir.join("modules").join(m).join("manifest.json")).ok()?).ok()
+    };
+    if let Some(gone) = man_of(id) {
+        let others: Vec<Manifest> = lock.modules.iter().filter(|l| l.id != id).filter_map(|l| man_of(&l.id)).collect();
+        let remaining: Vec<String> = provided_now(e)
+            .into_iter()
+            .filter(|(_, by)| by != id)
+            .map(|(p, _)| p)
+            .chain(others.iter().flat_map(|o| o.provides.clone()))
+            .collect();
+        for o in &others {
+            if let Some(r) = o.requires.iter().find(|r| gone.provides.contains(r) && !remaining.contains(r)) {
+                bail!("{} requires `{r}`, which only {id} provides: remove {} first", o.id, o.id);
+            }
+        }
+    }
     lock.modules.retain(|l| l.id != id);
     if !lock.removed.iter().any(|r| r == id) {
         lock.removed.push(id.to_string());
@@ -382,6 +495,8 @@ pub fn publish(wasm: &Path, registry_dir: &Path) -> Result<Value> {
         url: file,
         signature: hex::encode(key.sign(signed_message(&man.id, &man.version, &sha).as_bytes()).to_bytes()),
         publisher: publisher.clone(),
+        provides: man.provides.clone(),
+        requires: man.requires.clone(),
     });
     i.modules.sort_by(|a, b| a.id.cmp(&b.id).then(version_cmp(&a.version, &b.version)));
     std::fs::write(&ip, serde_json::to_string_pretty(&i)? + "\n")?;

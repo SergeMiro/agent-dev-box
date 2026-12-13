@@ -343,7 +343,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         c(
             "module_add",
-            "Install a third-party WASM module from a registry (a protected change: a human signs it)",
+            "Install a third-party WASM module from a registry, with the modules it requires (a protected change: a human signs it)",
             Medium,
             true,
             false,

@@ -12,6 +12,8 @@ crate-type = ["cdylib"]
 [features]
 # version 1.1.0: also reports FIXME(security) markers, as high
 v2 = []
+# a second module, todo-report 1.0.0, that requires the "todo-index" capability todo-tracker provides
+report = []
 
 [dependencies]
 serde_json = "1"

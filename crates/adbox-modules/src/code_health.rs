@@ -1,5 +1,6 @@
 //! Code Health: complexity, long functions, duplication, swallowed errors, architecture rules and the
-//! debt register (TODO / FIXME / HACK markers).
+//! debt register (TODO / FIXME / HACK markers), and dead code: a private function whose name appears
+//! nowhere else in the project.
 //!
 //! Heuristic and language-light on purpose: JavaScript/TypeScript, Python, Rust, Go, Java, C#, PHP,
 //! Ruby are read as text, functions are found by their header and their body by braces (or indentation
@@ -252,6 +253,68 @@ fn markers(text: &str) -> Vec<(usize, String, String)> {
         .collect()
 }
 
+fn ident_re() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    C.get_or_init(|| Regex::new(r"[A-Za-z_$][\w$]*").unwrap())
+}
+
+/// Methods called by a language or a framework, never by name in the project.
+const IMPLICIT: &[&str] = &[
+    "main",
+    "init",
+    "new",
+    "fmt",
+    "drop",
+    "from",
+    "into",
+    "eq",
+    "ne",
+    "hash",
+    "clone",
+    "default",
+    "deref",
+    "deref_mut",
+    "next",
+    "cmp",
+    "partial_cmp",
+    "from_str",
+    "as_ref",
+    "as_mut",
+    "index",
+    "serialize",
+    "deserialize",
+    "try_from",
+    "poll",
+    "call",
+    "render",
+    "setup",
+    "teardown",
+    "constructor",
+    "toString",
+    "valueOf",
+];
+
+/// A function only its own file (or package) can call, so "no other mention" means unused.
+/// Decorated / attributed functions are skipped: a framework calls them.
+fn private_fn(path: &str, lines: &[&str], idx: usize, name: &str) -> bool {
+    if IMPLICIT.contains(&name) || name.starts_with("test") || name.starts_with("__") {
+        return false;
+    }
+    let prev = lines[..idx].iter().rev().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("");
+    if prev.starts_with("#[") || prev.starts_with('@') || prev.starts_with("[") {
+        return false;
+    }
+    let head = lines[idx].trim_start();
+    match lang(path) {
+        "rs" => !head.starts_with("pub") && !head.contains("extern"),
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => !head.starts_with("export") && !head.starts_with("static"),
+        "py" => name.starts_with('_'),
+        "go" => name.chars().next().is_some_and(|c| c.is_lowercase()),
+        "java" | "cs" | "php" | "kt" | "swift" => head.starts_with("private"),
+        _ => false,
+    }
+}
+
 impl Module for CodeHealth {
     fn manifest(&self) -> Manifest {
         Manifest {
@@ -262,9 +325,17 @@ impl Module for CodeHealth {
             provides: vec!["code-health".into(), "debt".into()],
             requires: vec![],
             permissions: Permissions { paths: vec![".".into()], hosts: vec![], tools: vec!["git".into()] },
-            rules: ["complexity", "long-function", "duplication", "swallowed-error", "architecture", "debt"]
-                .map(String::from)
-                .to_vec(),
+            rules: [
+                "complexity",
+                "long-function",
+                "duplication",
+                "swallowed-error",
+                "architecture",
+                "debt",
+                "dead-code",
+            ]
+            .map(String::from)
+            .to_vec(),
         }
     }
 
@@ -302,10 +373,15 @@ impl Module for CodeHealth {
             .collect();
         let mut out = vec![];
         let mut windows: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+        let mut names: BTreeMap<String, usize> = BTreeMap::new();
+        let mut private_fns: Vec<(String, Func)> = vec![];
         for f in &files {
             let Ok(text) = std::fs::read_to_string(ctx.root.join(f)) else { continue };
             if text.len() > 2 << 20 {
                 continue;
+            }
+            for w in ident_re().find_iter(&text) {
+                *names.entry(w.as_str().to_string()).or_default() += 1;
             }
             let norm: Vec<(usize, String)> = text
                 .lines()
@@ -320,7 +396,11 @@ impl Module for CodeHealth {
             if !in_scope(f) {
                 continue;
             }
+            let lines: Vec<&str> = text.lines().collect();
             for func in functions(f, &text) {
+                if private_fn(f, &lines, func.start - 1, &func.name) {
+                    private_fns.push((f.clone(), func.clone()));
+                }
                 let n = func.end - func.start + 1;
                 if func.complexity > max_cx {
                     out.push(
@@ -404,6 +484,28 @@ impl Module for CodeHealth {
                 );
             }
         }
+        if ctx.cfg_bool("dead_code", true) {
+            for (f, func) in &private_fns {
+                if names.get(&func.name).copied().unwrap_or(0) <= 1 {
+                    out.push(
+                        Finding::new(
+                            MODULE,
+                            "dead-code",
+                            Severity::Low,
+                            format!("{} in {f} is never used", func.name),
+                            &format!("{f}:{}:dead", func.name),
+                        )
+                        .with_message(format!(
+                            "private function {} ({} lines) is not referenced anywhere in the project; delete it",
+                            func.name,
+                            func.end - func.start + 1
+                        ))
+                        .at(f.clone(), Some(func.start as u32))
+                        .with_data(json!({"function": func.name})),
+                    );
+                }
+            }
+        }
         // one finding per pair of places, not per overlapping window
         let mut seen: Vec<(String, usize, String, usize)> = vec![];
         for (key, places) in &windows {
@@ -447,6 +549,7 @@ impl Module for CodeHealth {
             "duplication" => "Extract the duplicated lines into one function used by every place listed in the finding data.",
             "swallowed-error" => "Handle the error: log it with context, recover deliberately, or rethrow. An empty handler hides failures.",
             "architecture" => "Remove the forbidden import; go through the layer the rule's reason names.",
+            "dead-code" => "Delete the unused function (and anything only it used). If it is called by reflection or a framework, say so in a comment and accept the finding instead.",
             _ => "Resolve the marker or move it to the issue tracker, then delete the comment.",
         };
         Ok(FixPlan {
@@ -508,5 +611,22 @@ mod tests {
         assert!(target_matches(&glob("src/db/**"), "src/db/conn"));
         assert_eq!(imports("app/a.py", "from app.db import conn\nimport os\n")[0].1, "app/db");
         assert_eq!(markers("x // TODO: later\n# FIXME(security) prices\n")[1].1, "FIXME");
+    }
+
+    #[test]
+    fn private_functions() {
+        let rs = ["fn a() {}", "pub fn b() {}", "#[test]", "fn c() {}", "fn fmt() {}"];
+        assert!(private_fn("x.rs", &rs, 0, "a"));
+        assert!(!private_fn("x.rs", &rs, 1, "b"));
+        assert!(!private_fn("x.rs", &rs, 3, "c"), "attributed");
+        assert!(!private_fn("x.rs", &rs, 4, "fmt"), "trait method");
+        let js = ["function a() {}", "export function b() {}", "@Get()", "handler() {}"];
+        assert!(private_fn("x.js", &js, 0, "a"));
+        assert!(!private_fn("x.js", &js, 1, "b"));
+        assert!(!private_fn("x.ts", &js, 3, "handler"));
+        assert!(private_fn("x.py", &["def _h():"], 0, "_h"));
+        assert!(!private_fn("x.py", &["def h():"], 0, "h"), "public Python may be imported from outside");
+        assert!(private_fn("x.go", &["func helper() {"], 0, "helper"));
+        assert!(!private_fn("x.go", &["func Helper() {"], 0, "Helper"));
     }
 }

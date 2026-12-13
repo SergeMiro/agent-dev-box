@@ -75,6 +75,9 @@ jobs:
       - name: "e2e stage 4: test environments, OTLP intake, runtime error to PR, rollback"
         run: bash tests/e2e/stage4-delivery.sh
 
+      - name: "e2e stage 6: IaC/CI rules, agent config audit, migration safety, dead code, module requires"
+        run: bash tests/e2e/stage6-hardening.sh
+
       - name: adbox gate on adbox itself
         run: |
           set +e

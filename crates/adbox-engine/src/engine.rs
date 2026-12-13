@@ -102,8 +102,9 @@ impl Engine {
         let project = project::detect(&root);
         let mut modules = adbox_modules::builtin();
         let builtin: Vec<String> = modules.iter().map(|m| m.manifest().id).collect();
-        let (installed, module_errors) = crate::extmod::load_installed(&dir, &builtin, &config.section("wasm"));
+        let (installed, mut module_errors) = crate::extmod::load_installed(&dir, &builtin, &config.section("wasm"));
         modules.extend(installed);
+        module_errors.extend(crate::extmod::unmet_requires(&modules, &builtin, &config.modules.enabled));
         Ok(Self {
             root,
             dir,
@@ -187,6 +188,9 @@ impl Engine {
             }
         }
         if module == "runtime" {
+            if let Some(b) = &self.config.project.base {
+                cfg["base"] = json!(b);
+            }
             cfg["delivery"] = self.config.section("delivery");
             cfg["state_dir"] = json!(self.store.state_dir().display().to_string());
         }

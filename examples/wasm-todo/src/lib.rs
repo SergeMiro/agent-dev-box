@@ -3,6 +3,7 @@
 //! ```sh
 //! cargo build --release --target wasm32-unknown-unknown            # 1.0.0
 //! cargo build --release --target wasm32-unknown-unknown --features v2   # 1.1.0
+//! cargo build --release --target wasm32-unknown-unknown --features report   # todo-report 1.0.0 (requires todo-index)
 //! adbox module-publish --wasm target/wasm32-unknown-unknown/release/adbox_todo_module.wasm --index <registry dir>
 //! ```
 //!
@@ -20,11 +21,14 @@ extern "C" {
 
 #[cfg(not(feature = "v2"))]
 const VERSION: &str = "1.0.0";
+const REPORT: bool = cfg!(feature = "report");
 #[cfg(feature = "v2")]
 const VERSION: &str = "1.1.0";
 
 fn rules() -> Vec<&'static str> {
-    if cfg!(feature = "v2") {
+    if REPORT {
+        vec!["summary"]
+    } else if cfg!(feature = "v2") {
         vec!["todo", "fixme-security"]
     } else {
         vec!["todo"]
@@ -51,11 +55,22 @@ fn read(path: &str) -> Option<String> {
 }
 
 fn manifest() -> Value {
+    if REPORT {
+        return json!({
+            "id": "todo-report",
+            "version": VERSION,
+            "summary": "One summary finding: how many debt markers the project carries",
+            "provides": ["debt-report"],
+            "requires": ["todo-index"],
+            "permissions": {"paths": ["src/**", "lib/**"], "hosts": [], "tools": []},
+            "rules": rules(),
+        });
+    }
     json!({
         "id": "todo-tracker",
         "version": VERSION,
         "summary": "Debt markers (TODO, FIXME(security)) as findings",
-        "provides": ["debt"],
+        "provides": ["debt", "todo-index"],
         "requires": [],
         "permissions": {"paths": ["src/**", "lib/**", "test/**"], "hosts": [], "tools": []},
         "rules": rules(),
@@ -63,6 +78,11 @@ fn manifest() -> Value {
 }
 
 fn detect(input: &Value) -> Value {
+    if REPORT {
+        let n: usize = files("**").iter().filter_map(|f| read(f)).map(|t| t.matches("TODO").count()).sum();
+        return json!({"findings": [{"rule": "summary", "severity": "info", "title": format!("{n} debt marker(s)"),
+            "message": format!("{n} TODO marker(s) in src/ and lib/"), "fingerprint": "summary"}]});
+    }
     let cfg = &input["config"];
     let mut out = vec![];
     // e2e probe: try to read a path and report what the host answered

@@ -141,3 +141,82 @@ rules:
     paths:
       include: [".github/workflows/*.yml", ".github/workflows/*.yaml"]
     pattern-regex: 'ref:\s*\$\{\{\s*github\.event\.pull_request\.head\.(sha|ref)\s*\}\}'
+  - id: gha-unpinned-action
+    languages: [generic]
+    severity: WARNING
+    message: a third-party action is pinned to a moving tag or branch; pin it to a full commit sha
+    paths:
+      include: [".github/workflows/*.yml", ".github/workflows/*.yaml", "action.yml", "action.yaml"]
+    pattern-regex: 'uses:\s*["'']?(?!actions/|github/|\./|docker://)[\w.-]+/[\w./-]+@(?![0-9a-f]{40}\b)[\w.-]+'
+  - id: gha-write-all-permissions
+    languages: [generic]
+    severity: WARNING
+    message: the workflow token gets write access to everything; grant only the scopes the job needs
+    paths:
+      include: [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+    pattern-regex: 'permissions:\s*write-all'
+  - id: docker-latest-image
+    languages: [generic]
+    severity: WARNING
+    message: the base image is unpinned (no tag or :latest); pin a version, ideally a digest
+    paths:
+      include: ["Dockerfile", "*.Dockerfile", "Dockerfile.*", "Containerfile"]
+    pattern-regex: '(?im)^\s*FROM\s+(--platform=\S+\s+)?(?!scratch\b)[\w./-]+(:latest)?(\s+AS\s+\w+)?\s*$'
+  - id: docker-add-remote
+    languages: [generic]
+    severity: WARNING
+    message: ADD fetches a remote file without checking it; download with a checksum or COPY a vendored file
+    paths:
+      include: ["Dockerfile", "*.Dockerfile", "Dockerfile.*", "Containerfile"]
+    pattern-regex: '(?im)^\s*ADD\s+(--\S+\s+)*https?://'
+  - id: docker-runs-as-root
+    languages: [generic]
+    severity: WARNING
+    message: the image runs as root (USER root, or USER 0)
+    paths:
+      include: ["Dockerfile", "*.Dockerfile", "Dockerfile.*", "Containerfile"]
+    pattern-regex: '(?im)^\s*USER\s+(root|0)(:\S+)?\s*$'
+  - id: k8s-privileged
+    languages: [generic]
+    severity: ERROR
+    message: a container or pod gets host-level power (privileged, host namespaces, or allowPrivilegeEscalation)
+    paths:
+      include: ["*.yml", "*.yaml"]
+      exclude: [".github/**"]
+    pattern-regex: '(?m)^[\s-]*(privileged|hostNetwork|hostPID|hostIPC|allowPrivilegeEscalation):\s*true\b'
+  - id: k8s-host-path
+    languages: [generic]
+    severity: WARNING
+    message: a hostPath volume mounts the node's filesystem into the pod
+    paths:
+      include: ["*.yml", "*.yaml"]
+      exclude: [".github/**"]
+    pattern-regex: '(?m)^[\s-]*hostPath:'
+  - id: compose-docker-socket
+    languages: [generic]
+    severity: ERROR
+    message: the Docker socket is mounted into a container, which gives it root on the host
+    paths:
+      include: ["*.yml", "*.yaml"]
+    pattern-regex: '/var/run/docker\.sock'
+  - id: tf-open-ingress
+    languages: [generic]
+    severity: ERROR
+    message: a security group or firewall rule is open to the whole internet (0.0.0.0/0 or ::/0)
+    paths:
+      include: ["*.tf"]
+    pattern-regex: '(cidr_blocks|ipv6_cidr_blocks|source_ranges|cidr_ipv4|cidr_ipv6)\s*=\s*\[?\s*"(0\.0\.0\.0/0|::/0)"'
+  - id: tf-public-bucket
+    languages: [generic]
+    severity: ERROR
+    message: a storage bucket is publicly readable or writable
+    paths:
+      include: ["*.tf"]
+    pattern-regex: '(acl\s*=\s*"public-read(-write)?"|block_public_acls\s*=\s*false|"allUsers"|"allAuthenticatedUsers")'
+  - id: tf-unencrypted-storage
+    languages: [generic]
+    severity: WARNING
+    message: storage is created with encryption switched off
+    paths:
+      include: ["*.tf"]
+    pattern-regex: '(storage_encrypted|encrypted)\s*=\s*false'

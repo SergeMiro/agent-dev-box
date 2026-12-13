@@ -88,9 +88,11 @@ Also in stage 3: the kill switch (3.2), Agent Guard probes with a control run ou
 (3.3), SAST in shadow mode (3.4), the ShieldTrail adapter on a recorded attack chain (3.5).
 Residual risks are listed in [SANDBOX.md](SANDBOX.md).
 
-Not done in phase 3, although the module rows above name them: Agent Guard's audit of the agent's
-own MCP servers and skills and its budgets; AppSec's IaC, API/DB checks, DAST and malicious-code
-review of PRs; an active red team against the product's AI features (AI Security reads ShieldTrail's
+Done later (stage 6, below): Agent Guard's audit of the agent's own MCP servers, permissions, hooks
+and instruction files; AppSec's IaC and CI rules.
+
+Not done in phase 3, although the module rows above name them: Agent Guard's budgets; AppSec's
+API/DB checks, DAST and malicious-code review of PRs; an active red team against the product's AI features (AI Security reads ShieldTrail's
 recordings, it does not generate attacks); the macOS sandbox.
 
 ## Phase 4 exit criterion
@@ -112,8 +114,10 @@ and an unrelated feature. `tests/e2e/stage4-delivery.sh`:
 | ERROR log records count too; an error without a request to replay cannot be verified as fixed | 4.6 |
 | `adbox env down` leaves no process and no worktree | 4.7 |
 
-Not done in phase 4, although the Delivery and Runtime rows name them: CI health, migration safety,
-rollout strategies (canary, blue-green), infra drift, SLOs, performance and cost; OTLP protobuf.
+Done later (stage 6): migration safety; CI configuration health as SAST rules.
+
+Not done in phase 4, although the Delivery and Runtime rows name them: CI run health (flaky or slow
+pipelines), rollout strategies (canary, blue-green), infra drift, SLOs, performance and cost; OTLP protobuf.
 
 ## Phase 5 exit criterion
 
@@ -136,10 +140,12 @@ The WASM host's own limits are unit-tested with hand-written modules (`crates/ad
 fuel, memory cap, imports, path escapes through `..` and symlinks, rule spoofing, fix steps outside the
 manifest's tools.
 
-Not done in phase 5: dead-code detection (Code Health is text-based, no call graph), Code Health for
-languages beyond the brace and indentation heuristics, a hosted public registry (a registry is a
-directory or a static URL), module-to-module `requires` resolution, network or tool access for WASM
-modules (deliberately absent in ABI 1).
+Done later (stage 6): dead code (private functions only, by name, no call graph) and `requires`
+resolution.
+
+Not done in phase 5: Code Health for languages beyond the brace and indentation heuristics, a call
+graph, a hosted public registry (a registry is a directory or a static URL), network or tool access for
+WASM modules (deliberately absent in ABI 1).
 
 Codex and OpenCode adapters: done after phase 4, `tests/e2e/agents.sh`. Not live-tested on the build
 server: its Codex login had expired and its OpenCode (1.16) could not reach a model; both are
@@ -159,3 +165,16 @@ Not in the MVP: reachability, licenses, containers, SAST/DAST, mutation testing,
   JSONL journal; SQLite comes when concurrent writers appear.
 * Policies are TOML evaluated in Rust; Cedar replaces the evaluator when attribute-based rules are needed.
 * Built-in modules are crates. Third-party modules are WASM (`adbox-wasm`, ABI `adbox-wasm-1`), added in phase 5 once the contract had survived eleven built-in modules unchanged.
+
+## Stage 6: hardening (roadmap leftovers that run on one Linux machine)
+
+`tests/e2e/stage6-hardening.sh`:
+
+| Step | Section |
+|---|---|
+| SAST flags an unpinned base image, `ADD <url>`, `USER root`, privileged pods, host namespaces, hostPath, the Docker socket, open ingress, public buckets, a `write-all` token and a third-party action on a moving tag; first-party actions are not flagged; SAST stays shadow | 6.1 |
+| adbox's own hooks and MCP entry pass the configuration audit; an unpinned `npx` server, a token written into `.mcp.json`, plain http to a remote server (not localhost), `/` handed to a filesystem server, `bypassPermissions`, a `curl \| sh` hook, an injected order and invisible Unicode in a slash command are found | 6.2 |
+| the token is named, never echoed; high findings block, medium ones do not; the fix plan hands it to a person; verify closes each after the fix | 6.2 |
+| dead code: an unused private function is found, a used and an exported one are not; deleting it closes the finding | 6.4 |
+| a new migration with NOT NULL without default and DROP COLUMN blocks; CREATE INDEX without CONCURRENTLY is reported; editing a migration already on the base is caught; the safe rewrite passes; after the merge nothing is re-judged | 6.3 |
+| `module-add todo-report` installs `todo-tracker` too (it provides `todo-index`); removing the provider is refused; disabling it makes the gate hand over to a human; removing the dependent first, then the provider, works | 6.5 |
