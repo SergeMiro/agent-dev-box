@@ -176,6 +176,7 @@ fn serve_one(s: TcpStream, got: &Mutex<Vec<(String, Value)>>) -> Result<()> {
     r.read_line(&mut line)?;
     let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
     let mut len = 0usize;
+    let mut ct = String::from("application/json");
     loop {
         let mut h = String::new();
         if r.read_line(&mut h)? == 0 || h.trim().is_empty() {
@@ -184,12 +185,14 @@ fn serve_one(s: TcpStream, got: &Mutex<Vec<(String, Value)>>) -> Result<()> {
         if let Some((k, v)) = h.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 len = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("content-type") {
+                ct = v.trim().to_string();
             }
         }
     }
     let mut body = vec![0; len.min(16 << 20)];
     r.read_exact(&mut body)?;
-    if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+    if let Ok(v) = crate::otlp::decode_body(path.ends_with("/v1/logs"), &ct, &body) {
         got.lock().unwrap().push((path, v));
     }
     out.write_all(
@@ -250,6 +253,11 @@ pub fn ingest(state: &Path, errs: &[ErrorEvent]) -> Result<()> {
         writeln!(f, "{}", serde_json::to_string(e)?)?;
     }
     Ok(())
+}
+
+/// Record request samples for the SLO check (called by the OTLP intake).
+pub fn record_requests(state: &Path, reqs: &[crate::otlp::RequestSample]) -> Result<()> {
+    crate::slo::record(state, reqs)
 }
 
 /// Take everything in the inbox; what was taken is kept in `processed.jsonl`.
@@ -432,6 +440,7 @@ impl Module for Runtime {
             },
             rules: std::iter::once("runtime-error".to_string())
                 .chain(crate::migrations::RULES.iter().map(|r| r.to_string()))
+                .chain(crate::slo::RULES.iter().map(|r| r.to_string()))
                 .collect(),
         }
     }
@@ -447,6 +456,9 @@ impl Module for Runtime {
         }
         let mut out: Vec<Finding> = by_fp.into_values().map(|(e, n)| to_finding(ctx.root, &e, n)).collect();
         out.extend(migration_findings(ctx));
+        if let Some(slo) = crate::slo::cfg(&ctx.config) {
+            out.extend(crate::slo::detect(&state_dir(ctx), &slo));
+        }
         Ok(out)
     }
 
@@ -465,6 +477,10 @@ impl Module for Runtime {
                 found.len()
             );
             return Ok(VerifyOutcome { still_present, evidence: Evidence::new("migration-check", summary) });
+        }
+        if f.data["kind"] == "slo" {
+            let slo = crate::slo::cfg(&ctx.config).context("[runtime.slo] is gone from config.toml")?;
+            return crate::slo::verify(ctx, &slo, f);
         }
         let ev: ErrorEvent = serde_json::from_value(f.data["event"].clone()).context("not a runtime finding")?;
         if ev.target.is_empty() {
@@ -519,6 +535,28 @@ impl Module for Runtime {
                 ],
             });
         }
+        if f.data["kind"] == "slo" {
+            return Ok(FixPlan {
+                finding_id: f.id.clone(),
+                summary: format!("bring {} back inside its SLO", f.data["route"].as_str().unwrap_or("")),
+                risk: RiskClass::Medium,
+                files: vec![],
+                steps: vec![],
+                agent_prompt: format!(
+                    "Runtime SLO finding {id}: {msg}\nFind what made {m} {r} slow or failing on commit {c} (compare with the \
+                     previous deploy: N+1 queries, a missing index, a blocking call, a retry loop). Do not raise the SLO in \
+                     config.toml. Then run `adbox verify --id {id}`: it starts the app and times {n} requests to {t}.",
+                    id = f.id,
+                    msg = f.message,
+                    m = f.data["method"].as_str().unwrap_or(""),
+                    r = f.data["route"].as_str().unwrap_or(""),
+                    c = f.data["commit"].as_str().unwrap_or(""),
+                    n = f.data["requests"],
+                    t = f.data["target"].as_str().unwrap_or("")
+                ),
+                human_steps: vec!["Roll back the environment (`adbox env rollback`) while the fix is made (human).".into()],
+            });
+        }
         let cause = &f.data["cause"];
         let sha = cause["sha"].as_str().filter(|_| cause["root_commit"] != true);
         let prompt = format!(
@@ -566,6 +604,14 @@ impl Module for Runtime {
                     "Keep runtime enabled: every changed migration is re-read on each scan, and destructive steps block"
                         .into(),
                 content: Some(format!("[rules.\"runtime/{}\"]\nmode = \"enforce\"\n", f.rule)),
+            });
+        }
+        if f.data["kind"] == "slo" {
+            return Ok(Prevention {
+                kind: "test".into(),
+                summary: "Add a latency budget test for the route (or a load step in CI) so a slow change fails before deploy"
+                    .into(),
+                content: None,
             });
         }
         let ev = &f.data["event"];

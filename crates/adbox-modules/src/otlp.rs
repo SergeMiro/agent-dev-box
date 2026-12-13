@@ -168,6 +168,278 @@ pub fn errors_from_logs(doc: &Value) -> Vec<ErrorEvent> {
     out
 }
 
+/// One request a server span describes: what the SLO check measures.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RequestSample {
+    pub service: String,
+    pub environment: String,
+    pub commit: String,
+    pub method: String,
+    /// `http.route` when the framework sets it, else the path without its query.
+    pub route: String,
+    /// The concrete path and query of this request, replayable.
+    pub target: String,
+    pub status_code: Option<u16>,
+    pub error: bool,
+    pub duration_ms: f64,
+    pub time_unix_nano: String,
+}
+
+fn nanos(v: &Value) -> Option<u128> {
+    match v {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.as_u64().map(u128::from),
+        _ => None,
+    }
+}
+
+/// Server spans of an OTLP trace export (kind SERVER, or an HTTP span without a parent).
+pub fn requests_from_traces(doc: &Value) -> Vec<RequestSample> {
+    let mut out = vec![];
+    for rs in doc["resourceSpans"].as_array().into_iter().flatten() {
+        let (service, environment, commit) = resource(&rs["resource"]);
+        for ss in rs["scopeSpans"].as_array().into_iter().flatten() {
+            for s in ss["spans"].as_array().into_iter().flatten() {
+                let a = attrs(&s["attributes"]);
+                let (method, target, status_code) = request(&a);
+                let server = s["kind"].as_i64() == Some(2) || s["kind"] == "SPAN_KIND_SERVER";
+                let root = s["parentSpanId"].as_str().unwrap_or("").is_empty();
+                if !(server || (root && !method.is_empty())) {
+                    continue;
+                }
+                let (Some(start), Some(end)) = (nanos(&s["startTimeUnixNano"]), nanos(&s["endTimeUnixNano"])) else {
+                    continue;
+                };
+                let mut route = pick(&a, &["http.route"]);
+                if route.is_empty() {
+                    route = target.split('?').next().unwrap_or("").to_string();
+                }
+                if route.is_empty() {
+                    route = s["name"].as_str().unwrap_or("").to_string();
+                }
+                let error = s["status"]["code"].as_i64() == Some(2)
+                    || s["status"]["code"] == "STATUS_CODE_ERROR"
+                    || status_code.is_some_and(|c| c >= 500);
+                out.push(RequestSample {
+                    service: service.clone(),
+                    environment: environment.clone(),
+                    commit: commit.clone(),
+                    method,
+                    route,
+                    target,
+                    status_code,
+                    error,
+                    duration_ms: end.saturating_sub(start) as f64 / 1e6,
+                    time_unix_nano: end.to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
+// ---------- OTLP/HTTP protobuf ----------
+//
+// A protobuf export is turned into the JSON encoding above, so one parser serves both. Only the
+// fields adbox reads are decoded (opentelemetry-proto v1 field numbers); everything else is skipped.
+
+enum Field<'a> {
+    Varint(u64),
+    Fixed64(u64),
+    Bytes(&'a [u8]),
+    /// read and skipped: no field adbox uses is fixed32
+    Fixed32,
+}
+
+fn varint(b: &[u8], i: &mut usize) -> anyhow::Result<u64> {
+    let mut v = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *b.get(*i).ok_or_else(|| anyhow::anyhow!("truncated varint"))?;
+        *i += 1;
+        v |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(v);
+        }
+    }
+    anyhow::bail!("varint too long")
+}
+
+fn fields(b: &[u8]) -> anyhow::Result<Vec<(u64, Field<'_>)>> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        let key = varint(b, &mut i)?;
+        let (num, wire) = (key >> 3, key & 7);
+        let take = |i: &mut usize, n: usize| -> anyhow::Result<&[u8]> {
+            let s = b.get(*i..*i + n).ok_or_else(|| anyhow::anyhow!("truncated field {num}"))?;
+            *i += n;
+            Ok(s)
+        };
+        let f = match wire {
+            0 => Field::Varint(varint(b, &mut i)?),
+            1 => Field::Fixed64(u64::from_le_bytes(take(&mut i, 8)?.try_into()?)),
+            2 => {
+                let n = varint(b, &mut i)? as usize;
+                Field::Bytes(take(&mut i, n)?)
+            }
+            5 => {
+                take(&mut i, 4)?;
+                Field::Fixed32
+            }
+            w => anyhow::bail!("unsupported wire type {w} (field {num})"),
+        };
+        out.push((num, f));
+    }
+    Ok(out)
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn pb_any(b: &[u8]) -> anyhow::Result<Value> {
+    let mut v = serde_json::Map::new();
+    for (n, f) in fields(b)? {
+        match (n, f) {
+            (1, Field::Bytes(s)) => v.insert("stringValue".into(), Value::String(text(s))),
+            (2, Field::Varint(x)) => v.insert("boolValue".into(), Value::Bool(x != 0)),
+            (3, Field::Varint(x)) => v.insert("intValue".into(), Value::String((x as i64).to_string())),
+            (4, Field::Fixed64(x)) => v.insert("doubleValue".into(), serde_json::json!(f64::from_bits(x))),
+            (7, Field::Bytes(s)) => v.insert("bytesValue".into(), Value::String(hex_of(s))),
+            _ => None,
+        };
+    }
+    Ok(Value::Object(v))
+}
+
+fn pb_kv(b: &[u8]) -> anyhow::Result<Value> {
+    let (mut key, mut value) = (String::new(), Value::Object(Default::default()));
+    for (n, f) in fields(b)? {
+        match (n, f) {
+            (1, Field::Bytes(s)) => key = text(s),
+            (2, Field::Bytes(s)) => value = pb_any(s)?,
+            _ => {}
+        }
+    }
+    Ok(serde_json::json!({"key": key, "value": value}))
+}
+
+fn hex_of(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn pb_resource(b: &[u8]) -> anyhow::Result<Value> {
+    let mut attrs = vec![];
+    for (n, f) in fields(b)? {
+        if let (1, Field::Bytes(s)) = (n, f) {
+            attrs.push(pb_kv(s)?);
+        }
+    }
+    Ok(serde_json::json!({"attributes": attrs}))
+}
+
+fn pb_event(b: &[u8]) -> anyhow::Result<Value> {
+    let mut e = serde_json::json!({"attributes": []});
+    for (n, f) in fields(b)? {
+        match (n, f) {
+            (1, Field::Fixed64(t)) => e["timeUnixNano"] = Value::String(t.to_string()),
+            (2, Field::Bytes(s)) => e["name"] = Value::String(text(s)),
+            (3, Field::Bytes(s)) => e["attributes"].as_array_mut().unwrap().push(pb_kv(s)?),
+            _ => {}
+        }
+    }
+    Ok(e)
+}
+
+fn pb_span(b: &[u8]) -> anyhow::Result<Value> {
+    let mut s = serde_json::json!({"attributes": [], "events": []});
+    for (n, f) in fields(b)? {
+        match (n, f) {
+            (1, Field::Bytes(x)) => s["traceId"] = Value::String(hex_of(x)),
+            (2, Field::Bytes(x)) => s["spanId"] = Value::String(hex_of(x)),
+            (4, Field::Bytes(x)) => s["parentSpanId"] = Value::String(hex_of(x)),
+            (5, Field::Bytes(x)) => s["name"] = Value::String(text(x)),
+            (6, Field::Varint(k)) => s["kind"] = serde_json::json!(k),
+            (7, Field::Fixed64(t)) => s["startTimeUnixNano"] = Value::String(t.to_string()),
+            (8, Field::Fixed64(t)) => s["endTimeUnixNano"] = Value::String(t.to_string()),
+            (9, Field::Bytes(x)) => s["attributes"].as_array_mut().unwrap().push(pb_kv(x)?),
+            (11, Field::Bytes(x)) => s["events"].as_array_mut().unwrap().push(pb_event(x)?),
+            (15, Field::Bytes(x)) => {
+                let mut st = serde_json::json!({});
+                for (n, f) in fields(x)? {
+                    match (n, f) {
+                        (2, Field::Bytes(m)) => st["message"] = Value::String(text(m)),
+                        (3, Field::Varint(c)) => st["code"] = serde_json::json!(c),
+                        _ => {}
+                    }
+                }
+                s["status"] = st;
+            }
+            _ => {}
+        }
+    }
+    Ok(s)
+}
+
+fn pb_log(b: &[u8]) -> anyhow::Result<Value> {
+    let mut r = serde_json::json!({"attributes": []});
+    for (n, f) in fields(b)? {
+        match (n, f) {
+            (1, Field::Fixed64(t)) => r["timeUnixNano"] = Value::String(t.to_string()),
+            (2, Field::Varint(s)) => r["severityNumber"] = serde_json::json!(s),
+            (3, Field::Bytes(x)) => r["severityText"] = Value::String(text(x)),
+            (5, Field::Bytes(x)) => r["body"] = pb_any(x)?,
+            (6, Field::Bytes(x)) => r["attributes"].as_array_mut().unwrap().push(pb_kv(x)?),
+            (9, Field::Bytes(x)) => r["traceId"] = Value::String(hex_of(x)),
+            (10, Field::Bytes(x)) => r["spanId"] = Value::String(hex_of(x)),
+            _ => {}
+        }
+    }
+    Ok(r)
+}
+
+/// `ExportTraceServiceRequest` or `ExportLogsServiceRequest` (protobuf) → the OTLP JSON encoding.
+pub fn proto_to_json(logs: bool, b: &[u8]) -> anyhow::Result<Value> {
+    let (outer, inner, leaf) =
+        if logs { ("resourceLogs", "scopeLogs", "logRecords") } else { ("resourceSpans", "scopeSpans", "spans") };
+    let mut resources = vec![];
+    for (n, f) in fields(b)? {
+        let (1, Field::Bytes(rb)) = (n, f) else { continue };
+        let mut res = serde_json::json!({"resource": {"attributes": []}, inner: []});
+        for (n, f) in fields(rb)? {
+            match (n, f) {
+                (1, Field::Bytes(x)) => res["resource"] = pb_resource(x)?,
+                (2, Field::Bytes(x)) => {
+                    let mut items = vec![];
+                    for (n, f) in fields(x)? {
+                        if let (2, Field::Bytes(y)) = (n, f) {
+                            items.push(if logs { pb_log(y)? } else { pb_span(y)? });
+                        }
+                    }
+                    res[inner].as_array_mut().unwrap().push(serde_json::json!({ leaf: items }));
+                }
+                _ => {}
+            }
+        }
+        resources.push(res);
+    }
+    Ok(serde_json::json!({ outer: resources }))
+}
+
+/// Parse an OTLP/HTTP body by its content type: JSON or protobuf. Anything else is refused.
+pub fn decode_body(logs: bool, content_type: &str, body: &[u8]) -> anyhow::Result<Value> {
+    let ct = content_type.trim_start().to_ascii_lowercase();
+    if ct.starts_with("application/json") {
+        Ok(serde_json::from_slice(body)?)
+    } else if ct.starts_with("application/x-protobuf") || ct.starts_with("application/protobuf") {
+        proto_to_json(logs, body)
+    } else {
+        anyhow::bail!(
+            "unsupported content type {content_type:?}: OTLP/HTTP is application/json or application/x-protobuf"
+        )
+    }
+}
+
 /// A stack frame: file, line, function.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Frame {

@@ -89,10 +89,11 @@ Also in stage 3: the kill switch (3.2), Agent Guard probes with a control run ou
 Residual risks are listed in [SANDBOX.md](SANDBOX.md).
 
 Done later (stage 6, below): Agent Guard's audit of the agent's own MCP servers, permissions, hooks
-and instruction files; AppSec's IaC and CI rules.
+and instruction files; AppSec's IaC and CI rules. Done later (stage 7, below): Agent Guard's budgets
+and malicious-code review of a branch; DAST and API checks (OpenAPI).
 
-Not done in phase 3, although the module rows above name them: Agent Guard's budgets; AppSec's
-API/DB checks, DAST and malicious-code review of PRs; an active red team against the product's AI features (AI Security reads ShieldTrail's
+Not done in phase 3, although the module rows above name them: database checks (AppSec reads no
+live database); an active red team against the product's AI features (AI Security reads ShieldTrail's
 recordings, it does not generate attacks); the macOS sandbox.
 
 ## Phase 4 exit criterion
@@ -114,10 +115,11 @@ and an unrelated feature. `tests/e2e/stage4-delivery.sh`:
 | ERROR log records count too; an error without a request to replay cannot be verified as fixed | 4.6 |
 | `adbox env down` leaves no process and no worktree | 4.7 |
 
-Done later (stage 6): migration safety; CI configuration health as SAST rules.
+Done later (stage 6): migration safety; CI configuration health as SAST rules. Done later (stage 7):
+OTLP protobuf; SLOs (p95 latency and error rate per route).
 
 Not done in phase 4, although the Delivery and Runtime rows name them: CI run health (flaky or slow
-pipelines), rollout strategies (canary, blue-green), infra drift, SLOs, performance and cost; OTLP protobuf.
+pipelines), rollout strategies (canary, blue-green), infra drift, cost; gzip-compressed OTLP.
 
 ## Phase 5 exit criterion
 
@@ -178,3 +180,20 @@ Not in the MVP: reachability, licenses, containers, SAST/DAST, mutation testing,
 | dead code: an unused private function is found, a used and an exported one are not; deleting it closes the finding | 6.4 |
 | a new migration with NOT NULL without default and DROP COLUMN blocks; CREATE INDEX without CONCURRENTLY is reported; editing a migration already on the base is caught; the safe rewrite passes; after the merge nothing is re-judged | 6.3 |
 | `module-add todo-report` installs `todo-tracker` too (it provides `todo-index`); removing the provider is refused; disabling it makes the gate hand over to a human; removing the dependent first, then the provider, works | 6.5 |
+
+## Stage 7: the running app (roadmap leftovers that need an app, all on 127.0.0.1)
+
+`tests/e2e/stage7-running.sh`:
+
+| Step | Section |
+|---|---|
+| the OpenTelemetry Python SDK (1.37, `http/protobuf`) is refused without the ingest token; with it, a span with an exception event and an ERROR log record become runtime findings (hex trace id, request, stack); gzip and truncated protobuf are refused | 7.1 |
+| an SDK-instrumented app deployed with `adbox env up`: 5 slow requests are not judged (`min_requests`), 20 are: `slo/latency` on the deployed commit blocks the gate; verify times the slow working tree (open), then the fix (closed); the fixed deploy is judged on its own traffic; a regression reopens the same finding | 7.2 |
+| DAST starts the app from the working tree and stops it after: leaked `.env` (reported by shape, not content) and `.git`, reflected XSS through a crawled link, a SQL error on a quote, an open redirect, CORS reflection with credentials, a stack trace, missing headers; OpenAPI: a secured operation answering without credentials, an unlisted status; `[rules."sast/dast"]` enforces a whole family; after the fix verify closes every one | 7.3 |
+| budgets: edit 3 of 2 is refused with the limit named, then every call, reads included; another session is unaffected; Stop hands over instead of blocking; an agent cannot reset (CLI or shell); a human can; `tool_calls` counts every call; agent-guard off = no budget | 7.4 |
+| malicious-code review: code already on the base is not flagged; on a branch, a `postinstall` that pipes curl to sh, decode-and-eval, an SSH key read in a file that POSTs, a 680-character base64 blob, bidi characters are; a plain `child_process` call is not; the high ones block, the plan goes to a person; removing them closes all | 7.5 |
+
+Limits: DAST probes only what it can reach by GET from the configured paths, one crawl level and the
+OpenAPI contract (JSON, not YAML); it sends no authenticated requests. The malicious-code review is
+pattern-based on added lines, a lead for a person, not a verdict. SLOs need server spans (`kind =
+SERVER` or a root HTTP span) and are judged per route on the newest commit seen in an environment.

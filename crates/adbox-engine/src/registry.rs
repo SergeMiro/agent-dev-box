@@ -435,6 +435,24 @@ pub fn commands() -> Vec<CommandSpec> {
             h_kill,
         ),
         c(
+            "budget",
+            "Agent session budgets: the limits in policy.toml [budget] and what each session has used",
+            Low,
+            true,
+            false,
+            vec![],
+            h_budget,
+        ),
+        c(
+            "budget_reset",
+            "Human-only: give an agent session that ran out of budget a fresh one",
+            High,
+            false,
+            false,
+            vec![a("session", Str, false, "session id (default: every session)")],
+            h_budget_reset,
+        ),
+        c(
             "sessions",
             "Live sandbox sessions of this project: id, pid, command, grants",
             Low,
@@ -1248,6 +1266,16 @@ fn h_kill(c: &Call) -> Result<Outcome> {
     let killed = adbox_sandbox::kill(e.store.state_dir(), s(c, "session"))?;
     e.audit("sandbox.killed", json!({"sessions": killed, "via": format!("{:?}", c.via)}));
     Ok(Outcome::ok(json!({"killed": killed})))
+}
+
+fn h_budget(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    Ok(Outcome::ok(crate::budget::status(&e)))
+}
+
+fn h_budget_reset(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    Ok(Outcome::ok(crate::budget::reset(&e, s(c, "session"))?))
 }
 
 fn h_sessions(c: &Call) -> Result<Outcome> {

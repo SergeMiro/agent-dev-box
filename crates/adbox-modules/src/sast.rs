@@ -3,6 +3,7 @@
 //! opengrep runs as a pinned external engine with no network: bundled rules (`assets/sast-rules.yml`)
 //! plus the project's own in `.adbox/rules/sast/*.yml` (protected files: the agent cannot weaken them).
 //! New rules start in shadow mode (policy), so a noisy rule reports before it blocks.
+//! With `[sast] dast = true` the module also starts the app and probes it (`dast`): DAST and API checks.
 
 use crate::rel;
 use adbox_core::*;
@@ -72,7 +73,12 @@ impl Module for Sast {
             provides: vec!["sast".into()],
             requires: vec![],
             permissions: Permissions { paths: vec![".".into()], hosts: vec![], tools: vec!["opengrep".into()] },
-            rules: BUNDLED.lines().filter_map(|l| l.trim().strip_prefix("- id: ")).map(str::to_string).collect(),
+            rules: BUNDLED
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("- id: "))
+                .map(str::to_string)
+                .chain(crate::dast::RULES.iter().map(|r| r.to_string()))
+                .collect(),
         }
     }
 
@@ -111,10 +117,24 @@ impl Module for Sast {
         for f in &mut found {
             f.evidence.push(Evidence::new("opengrep", format!("opengrep rule {} matched", f.rule)));
         }
+        if ctx.cfg_bool("dast", false) {
+            found.extend(crate::dast::detect(ctx)?);
+        }
         Ok(found)
     }
 
     fn plan_fix(&self, _ctx: &Ctx, f: &Finding) -> Result<FixPlan> {
+        if f.data["kind"] == "dast" {
+            return Ok(FixPlan {
+                finding_id: f.id.clone(),
+                summary: format!("fix {}", f.title),
+                risk: RiskClass::Medium,
+                files: vec![],
+                steps: vec![],
+                agent_prompt: crate::dast::fix_prompt(f),
+                human_steps: vec![],
+            });
+        }
         let path = f.location.as_ref().map(|l| l.path.clone()).unwrap_or_default();
         let line = f.location.as_ref().and_then(|l| l.line).map(|l| format!(":{l}")).unwrap_or_default();
         Ok(FixPlan {

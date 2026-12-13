@@ -1,6 +1,6 @@
 //! Policy: what blocks, what only watches, what needs a human.
 //!
-//! Rules are keyed by `module` or `module/rule`; the most specific key wins.
+//! Rules are keyed by `module`, `module/rule`, or a prefix of a nested rule (`sast/dast`); the most specific key wins.
 
 use adbox_core::{Finding, RiskClass, Severity};
 use anyhow::{Context, Result};
@@ -60,6 +60,24 @@ pub struct Budget {
     /// Times the Stop hook may send the agent back before handing over to a human.
     #[serde(default = "five")]
     pub max_stop_blocks: u32,
+    /// Per agent session (Agent Guard): tool calls of any kind. 0 = no limit.
+    #[serde(default)]
+    pub tool_calls: u32,
+    /// Per agent session: file writes and edits. 0 = no limit.
+    #[serde(default)]
+    pub edits: u32,
+    /// Per agent session: shell commands. 0 = no limit.
+    #[serde(default)]
+    pub commands: u32,
+    /// Per agent session: minutes from its first tool call. 0 = no limit.
+    #[serde(default)]
+    pub minutes: u32,
+}
+
+impl Budget {
+    pub fn session_limits(&self) -> bool {
+        self.tool_calls + self.edits + self.commands + self.minutes > 0
+    }
 }
 
 fn three() -> u32 {
@@ -71,7 +89,7 @@ fn five() -> u32 {
 
 impl Default for Budget {
     fn default() -> Self {
-        Self { max_fix_attempts: 3, max_stop_blocks: 5 }
+        Self { max_fix_attempts: 3, max_stop_blocks: 5, tool_calls: 0, edits: 0, commands: 0, minutes: 0 }
     }
 }
 
@@ -123,7 +141,14 @@ impl Policy {
     pub fn rule_cfg(&self, module: &str, rule: &str) -> (Mode, Severity) {
         let mut mode = self.defaults.mode;
         let mut sev = self.defaults.min_severity;
-        for key in [module.to_string(), format!("{module}/{rule}")] {
+        // `sast`, then `sast/dast`, then `sast/dast/exposed-file`: the most specific key wins
+        let mut keys = vec![module.to_string()];
+        let mut acc = module.to_string();
+        for part in rule.split('/') {
+            acc = format!("{acc}/{part}");
+            keys.push(acc.clone());
+        }
+        for key in keys {
             if let Some(c) = self.rules.get(&key) {
                 if let Some(m) = c.mode {
                     mode = m;

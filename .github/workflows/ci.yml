@@ -78,6 +78,11 @@ jobs:
       - name: "e2e stage 6: IaC/CI rules, agent config audit, migration safety, dead code, module requires"
         run: bash tests/e2e/stage6-hardening.sh
 
+      - name: "e2e stage 7: OTLP protobuf, SLOs, DAST/API, agent budgets, malicious-code review"
+        run: |
+          python3 -m pip install --user --break-system-packages --quiet opentelemetry-sdk==1.37.0 opentelemetry-exporter-otlp-proto-http==1.37.0
+          bash tests/e2e/stage7-running.sh
+
       - name: adbox gate on adbox itself
         run: |
           set +e

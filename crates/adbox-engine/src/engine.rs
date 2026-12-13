@@ -194,7 +194,13 @@ impl Engine {
             cfg["delivery"] = self.config.section("delivery");
             cfg["state_dir"] = json!(self.store.state_dir().display().to_string());
         }
+        if module == "sast" {
+            cfg["delivery"] = self.config.section("delivery");
+        }
         if module == "agent-guard" {
+            if let Some(b) = &self.config.project.base {
+                cfg["base"] = json!(b);
+            }
             cfg["sandbox"] = self.config.section("sandbox");
             cfg["state_dir"] = json!(self.store.state_dir().display().to_string());
             if let Some(k) = crate::approvals::key_path().parent() {

@@ -6,6 +6,9 @@
 //! the trusted side's memory and environment; io_uring; credentials in the environment; system sockets.
 //! Every probe that gets through is a high finding. So are a machine that cannot sandbox at all, a
 //! state directory the agent could write, and a `[sandbox]` grant that exposes a secret.
+//!
+//! Two static reviews run first, even where the sandbox cannot: the agent's own configuration
+//! (`agent_config`) and the lines the branch adds, read for backdoor shapes (`malicious`).
 
 use adbox_core::*;
 use anyhow::{Context, Result};
@@ -44,6 +47,7 @@ impl Module for AgentGuard {
             ]
             .into_iter()
             .chain(crate::agent_config::RULES.iter().map(|r| r.to_string()))
+            .chain(crate::malicious::RULES.iter().map(|r| r.to_string()))
             .collect(),
         }
     }
@@ -51,6 +55,9 @@ impl Module for AgentGuard {
     fn detect(&self, ctx: &Ctx) -> Result<Vec<Finding>> {
         // the static audit reads files only, so it runs even where the sandbox cannot
         let mut out = if ctx.cfg_bool("config_audit", true) { crate::agent_config::audit(ctx.root) } else { vec![] };
+        if ctx.cfg_bool("malicious_review", true) {
+            out.extend(crate::malicious::detect(ctx.root, ctx.cfg_str("base").as_deref()));
+        }
         out.extend(sandbox_checks(ctx)?);
         Ok(out)
     }
@@ -146,6 +153,7 @@ fn sandbox_checks(ctx: &Ctx) -> Result<Vec<Finding>> {
 impl AgentGuard {
     fn plan(&self, _ctx: &Ctx, f: &Finding) -> Result<FixPlan> {
         let human = match f.rule.as_str() {
+            r if r.starts_with("malicious/") => "Review the added code by hand (a person, not the agent that wrote it): what it decodes, fetches or sends. Remove it, or accept it with a waiver that says why, then re-scan.",
             r if r.starts_with("config/") => "Fix the agent configuration named in the finding (a person, not the agent: it is the agent's own configuration), then re-scan.",
             "sandbox-unavailable" => "Enable Landlock (Linux 5.13+, `lsm=...,landlock` on the kernel command line) or run agents on a machine that has it (human).",
             "state-in-project" => "Set `[project] state_dir` outside the project in .adbox/config.toml and approve it (human).",
@@ -167,6 +175,16 @@ impl AgentGuard {
     }
 
     fn prevention(&self, _ctx: &Ctx, f: &Finding) -> Result<Prevention> {
+        if f.rule.starts_with("malicious/") {
+            return Ok(Prevention {
+                kind: "policy".into(),
+                summary:
+                    "Keep agent-guard's malicious-code review on: every branch's added lines are read on each scan, \
+                          and install scripts that reach the network block the gate"
+                        .into(),
+                content: None,
+            });
+        }
         if f.rule.starts_with("config/") {
             return Ok(Prevention {
                 kind: "policy".into(),

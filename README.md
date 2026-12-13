@@ -75,11 +75,15 @@ adbox serve                    # web panel on 127.0.0.1, prints the URL with a o
 | **SAST:** opengrep, pinned, no network, bundled rules plus signed project rules, shadow by default | done |
 | **AI Security:** ShieldTrail adapter (completed attack chains, alerts, policy regressions on replay) | done |
 | **Test environments:** `adbox env up/down/status/rollback`, one worktree per deployed commit, optional release gate | done |
-| **Runtime:** OTLP/HTTP JSON intake; an error becomes a finding with trace, request, stack and the causing commit (`git blame` at the deployed commit); fix = revert, verified by replaying the request | done |
+| **Runtime:** OTLP/HTTP intake (JSON or protobuf); an error becomes a finding with trace, request, stack and the causing commit (`git blame` at the deployed commit); fix = revert, verified by replaying the request | done |
 | **SAST for infrastructure and CI:** Dockerfile, Kubernetes, Compose, Terraform, GitHub Actions (unpinned actions, write-all tokens, script injection) | done |
 | **Agent Guard, configuration audit:** the agent's own MCP servers (unpinned `npx`/`uvx`, plain http, inline secrets, whole-disk access), permissions and hooks (bypass mode, `curl \| sh`), instruction files (hidden Unicode, injected orders, exfiltration) | done |
 | **Migration safety:** changed migrations since the base: drops, renames, type changes, NOT NULL without default, locking indexes, edited applied migrations | done |
 | **Code Health, dead code:** private functions nothing else mentions | done |
+| **DAST and API checks:** the app started from the working tree on 127.0.0.1 and probed: leaked `.env`/`.git`, reflected XSS, SQL errors, open redirects, CORS reflection, stack traces, missing headers; OpenAPI (JSON) operations that answer without the declared credentials or with unlisted statuses | done |
+| **Runtime SLOs:** p95 latency and error rate per route from server spans, judged on the commit an environment runs; verify times the working tree itself | done |
+| **Agent Guard, budgets:** tool calls, edits, commands and minutes per agent session (`policy.toml [budget]`); past a limit every call is refused and the Stop hook hands over; only a human resets | done |
+| **Agent Guard, malicious-code review:** lines a branch adds: install scripts reaching the network, decode-and-execute, credential reads next to network sends, encoded blobs, Trojan Source | done |
 | **Module `requires`:** dependencies installed from the registry, removal refused while needed, an unmet requirement stops the gate | done |
 | **Codex and OpenCode adapters:** same guard and gate; Codex via `.codex/hooks.json` + MCP in `.codex/config.toml`, OpenCode via a plugin (`tool.execute.before`, `session.idle`) + MCP in `opencode.json` | done |
 | macOS sandbox (Seatbelt) | later |
@@ -287,6 +291,7 @@ bash tests/e2e/agents.sh                # Claude Code, Codex and OpenCode adapte
 bash tests/e2e/stage5-ecosystem.sh      # phase 5: WASM module install/update without a rebuild, code health, memory
 bash tests/e2e/stage4-delivery.sh       # phase 4: runtime error in a test environment → PR with trace and causing commit
 bash tests/e2e/stage6-hardening.sh      # IaC/CI rules, agent config audit, migration safety, dead code, module requires
+bash tests/e2e/stage7-running.sh        # OTLP protobuf (real OTel SDK), SLOs, DAST/API, agent budgets, malicious-code review
 ```
 
 `cargo test -p adbox-sandbox` also runs the jail against the real kernel (files, network, the proxy).

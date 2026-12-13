@@ -18,7 +18,7 @@ fn deny(reason: String) -> Value {
 
 fn human_only_re() -> &'static Regex {
     static C: OnceLock<Regex> = OnceLock::new();
-    C.get_or_init(|| Regex::new(r"\badbox\s+(approve|deny|tools-pin)\b").unwrap())
+    C.get_or_init(|| Regex::new(r"\badbox\s+(approve|deny|tools-pin|budget-reset)\b").unwrap())
 }
 
 fn write_op_re() -> &'static Regex {
@@ -89,7 +89,14 @@ fn acts(tool: &str, ti: &Value) -> Vec<Act> {
 pub fn pre_tool_use(e: &Engine, input: &Value, fetch: &dyn pkgcheck::Fetch) -> Value {
     let tool = input.get("tool_name").and_then(|t| t.as_str()).unwrap_or("");
     let ti = input.get("tool_input").cloned().unwrap_or(Value::Null);
-    for a in acts(tool, &ti) {
+    let acts = acts(tool, &ti);
+    let edits = acts.iter().filter(|a| matches!(a, Act::File(_))).count() as u32;
+    let commands = acts.iter().filter(|a| matches!(a, Act::Command(_))).count() as u32;
+    if let Some(reason) = crate::budget::charge(e, &crate::budget::session_of(input), edits, commands) {
+        e.audit("hook.denied", json!({"tool": tool, "reason": "budget"}));
+        return deny(reason);
+    }
+    for a in acts {
         let r = match a {
             Act::File(p) => check_file(e, tool, &p),
             Act::Command(c) => check_command(e, tool, &c, fetch),
@@ -126,7 +133,9 @@ fn check_file(e: &Engine, tool: &str, p: &str) -> Value {
 fn check_command(e: &Engine, tool: &str, cmd: &str, fetch: &dyn pkgcheck::Fetch) -> Value {
     if human_only_re().is_match(cmd) {
         e.audit("hook.denied", json!({"tool": tool, "command": cmd, "reason": "human-only"}));
-        return deny("adbox: approve/deny/tools-pin are human-only. Use `adbox request-approval` and wait.".into());
+        return deny(
+            "adbox: approve/deny/tools-pin/budget-reset are human-only. Use `adbox request-approval` and wait.".into(),
+        );
     }
     if cmd.contains(".adbox") && write_op_re().is_match(cmd) {
         e.audit("hook.denied", json!({"tool": tool, "command": cmd, "reason": "protected"}));
@@ -161,7 +170,13 @@ fn check_command(e: &Engine, tool: &str, cmd: &str, fetch: &dyn pkgcheck::Fetch)
 }
 
 /// Stop hook: re-run the fast checks, then the gate.
-pub fn stop(e: &Engine, _input: &Value) -> Value {
+pub fn stop(e: &Engine, input: &Value) -> Value {
+    // an agent over its budget is not sent back for more: a human takes over
+    if let Some(r) = crate::budget::exhausted(e, &crate::budget::session_of(input)) {
+        e.audit("stop.handover", json!({"reason": "budget", "limit": r}));
+        return json!({"systemMessage": format!(
+            "adbox: this agent session is over its budget ({r}); handing over to a human (`adbox budget`, then `adbox budget-reset`).")});
+    }
     let vm = adbox_modules::verification::Verification;
     // a disabled module is not run at all: an empty result here would wrongly close its findings
     let fast = if e.is_enabled("verification") {

@@ -2,6 +2,7 @@
 //! they call commands from `registry`, which call the engine.
 
 pub mod approvals;
+pub mod budget;
 pub mod config;
 pub mod engine;
 pub mod envs;

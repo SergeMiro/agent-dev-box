@@ -80,6 +80,12 @@ min_severity = "high"
 [budget]
 max_fix_attempts = 3
 max_stop_blocks = 5
+# Per agent session (Agent Guard, enforced by the PreToolUse hook). 0 = no limit.
+# Past a limit every tool call is refused until a human runs `adbox budget-reset`.
+tool_calls = 0
+edits = 0
+commands = 0
+minutes = 0
 "#;
 
 const WAIVERS: &str = r#"# Waivers: an exception needs a reason and an expiry date. Protected file.

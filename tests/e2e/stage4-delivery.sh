@@ -122,7 +122,9 @@ assert "telemetry without the ingest token: 401 (HTTP $rc)" '[ "$rc" = 401 ]'
 rc=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PANEL/v1/traces" -H "authorization: Bearer $PANEL_TOKEN" -H 'content-type: application/json' -d '{"resourceSpans":[]}')
 assert "the panel token is not an ingest token: 401" '[ "$rc" = 401 ]'
 rc=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PANEL/v1/traces" -H "authorization: Bearer $TOKEN" -H 'content-type: application/x-protobuf' --data-binary 'x')
-assert "protobuf is refused with a hint (415)" '[ "$rc" = 415 ]'
+assert "a body that is not protobuf is refused (400)" '[ "$rc" = 400 ]'
+rc=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$PANEL/v1/traces" -H "authorization: Bearer $TOKEN" -H 'content-type: text/plain' --data-binary 'x')
+assert "another content type is refused with a hint (415)" '[ "$rc" = 415 ]'
 
 section "4.1 test environments: deploy, telemetry, rollback"
 agent env-up --commit "$GOOD" --root "$P";     expect "deploy the good commit" 0

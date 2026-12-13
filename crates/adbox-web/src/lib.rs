@@ -189,7 +189,7 @@ impl Panel {
 
 /// Serve until the process is stopped. Prints one JSON line with the URL (token in the fragment).
 impl Panel {
-    /// OTLP/HTTP JSON intake. Exporters authenticate with the ingest token (`state/ingest.token`,
+    /// OTLP/HTTP intake (JSON or protobuf, uncompressed). Exporters authenticate with the ingest token (`state/ingest.token`,
     /// handed to environments by `adbox env up` as `OTEL_EXPORTER_OTLP_HEADERS`), not the panel token.
     fn otlp(&self, req: &Request, path: &str) -> Resp {
         let e = match Engine::open(&self.root) {
@@ -208,13 +208,18 @@ impl Panel {
                 "missing or wrong ingest token (OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer <state/ingest.token>)",
             );
         }
-        if !req.header("content-type").is_some_and(|c| c.trim_start().starts_with("application/json")) {
-            return Resp::err(415, "adbox takes OTLP/HTTP JSON: set OTEL_EXPORTER_OTLP_PROTOCOL=http/json");
+        if req.header("content-encoding").is_some_and(|c| !c.trim().eq_ignore_ascii_case("identity")) {
+            return Resp::err(415, "adbox takes uncompressed OTLP: unset OTEL_EXPORTER_OTLP_COMPRESSION");
         }
-        let doc: Value = match serde_json::from_slice(req.body) {
+        let ct = req.header("content-type").unwrap_or("").to_string();
+        let doc = match adbox_modules::otlp::decode_body(path == "/v1/logs", &ct, req.body) {
             Ok(v) => v,
-            Err(err) => return Resp::err(400, &format!("invalid OTLP JSON: {err}")),
+            Err(err) if ct.contains("json") || ct.contains("protobuf") => {
+                return Resp::err(400, &format!("invalid OTLP body: {err:#}"))
+            }
+            Err(err) => return Resp::err(415, &format!("{err:#}")),
         };
+        let protobuf = ct.contains("protobuf");
         let errs = if path == "/v1/logs" {
             adbox_modules::otlp::errors_from_logs(&doc)
         } else {
@@ -222,6 +227,12 @@ impl Panel {
         };
         if let Err(err) = adbox_modules::runtime::ingest(e.store.state_dir(), &errs) {
             return Resp::err(500, &format!("{err:#}"));
+        }
+        if path == "/v1/traces" {
+            let reqs = adbox_modules::otlp::requests_from_traces(&doc);
+            if let Err(err) = adbox_modules::runtime::record_requests(e.store.state_dir(), &reqs) {
+                return Resp::err(500, &format!("{err:#}"));
+            }
         }
         let mut new = vec![];
         if !errs.is_empty() {
@@ -238,6 +249,10 @@ impl Panel {
                     Err(err) => e.audit("scan.error", json!({"module": "runtime", "error": err.to_string()})),
                 }
             }
+        }
+        if protobuf {
+            // an empty Export*ServiceResponse: full success
+            return Resp { status: 200, content_type: "application/x-protobuf", body: String::new() };
         }
         Resp::json(200, json!({"partialSuccess": {}, "adbox": {"errors": errs.len(), "findings": new}}))
     }
