@@ -181,6 +181,11 @@ impl Engine {
                 cfg["test_command"] = json!(t);
             }
         }
+        if module == "code-health" {
+            if let Some(b) = &self.config.project.base {
+                cfg["base"] = json!(b);
+            }
+        }
         if module == "runtime" {
             cfg["delivery"] = self.config.section("delivery");
             cfg["state_dir"] = json!(self.store.state_dir().display().to_string());

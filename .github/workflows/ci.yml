@@ -29,6 +29,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Install pinned engines
         run: |
@@ -67,6 +68,9 @@ jobs:
 
       - name: "e2e agents: Claude Code, Codex and OpenCode adapters"
         run: bash tests/e2e/agents.sh
+
+      - name: "e2e stage 5: third-party WASM module install and update, code health, project memory"
+        run: bash tests/e2e/stage5-ecosystem.sh
 
       - name: "e2e stage 4: test environments, OTLP intake, runtime error to PR, rollback"
         run: bash tests/e2e/stage4-delivery.sh

@@ -56,6 +56,18 @@ min_severity = "high"
 mode = "enforce"       # an error in a running environment blocks the release
 min_severity = "high"
 
+[rules.code-health]
+mode = "shadow"        # reported, not blocking; enforce with [code-health] new_only = true as a ratchet
+min_severity = "medium"
+
+[rules."code-health/architecture"]
+mode = "enforce"       # a [[code-health.forbid]] rule a human wrote is meant to hold
+min_severity = "high"
+
+[rules.project-memory]
+mode = "enforce"       # a broken lesson is a regression the project already paid for once
+min_severity = "high"
+
 # Who may do what. Anything not listed: risk class decides (high = human).
 [actions]
 "pr.create" = "agent"
@@ -97,7 +109,9 @@ fn config(root: &Path) -> String {
 [modules]
 enabled = ["supply-chain", "secrets", "verification", "task-contract", "access"]
 # Off until set up: "agent-guard" (needs state_dir outside the project), "sast" (needs opengrep
-# pinned), "ai-security" (needs ShieldTrail events), "runtime" (needs [delivery.envs] and OTLP).
+# pinned), "ai-security" (needs ShieldTrail events), "runtime" (needs [delivery.envs] and OTLP),
+# "code-health" (set thresholds first), "project-memory" (once .adbox/memory/ or ADRs exist).
+# Third-party WASM modules: `adbox module-add` with [registry] url and trusted publisher keys.
 
 [agent]
 # Headless agent for fixes without a deterministic plan. The task prompt is the last argument.

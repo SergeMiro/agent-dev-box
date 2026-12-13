@@ -41,7 +41,7 @@ adbox serve                    # web panel on 127.0.0.1, prints the URL with a o
 10. **The platform is a target too.** Pinned tools, a scrubbed environment for them,
     a hash-chained journal, its own CI goes through its own gate.
 
-## What works today (phases 0 to 4)
+## What works today (phases 0 to 5)
 
 | Part | Status |
 |---|---|
@@ -78,7 +78,11 @@ adbox serve                    # web panel on 127.0.0.1, prints the URL with a o
 | **Runtime:** OTLP/HTTP JSON intake; an error becomes a finding with trace, request, stack and the causing commit (`git blame` at the deployed commit); fix = revert, verified by replaying the request | done |
 | **Codex and OpenCode adapters:** same guard and gate; Codex via `.codex/hooks.json` + MCP in `.codex/config.toml`, OpenCode via a plugin (`tool.execute.before`, `session.idle`) + MCP in `opencode.json` | done |
 | macOS sandbox (Seatbelt) | later |
-| Cedar policies, WASM module host | later |
+| **WASM module host:** third-party modules in wasmi with fuel and memory limits, reads limited to the approved manifest, no network or processes | done |
+| **Module registry:** `module-publish` (publisher-signed), `module-search/add/update/remove`; trusted publishers and every install signed by a human | done |
+| **Code Health:** complexity, long functions, duplication, swallowed errors, architecture rules (`[[code-health.forbid]]`), debt register, `new_only` ratchet | done |
+| **Project Memory:** conventions, ADR index, lessons from closed findings as patterns and regression tests, a block in AGENTS.md / CLAUDE.md (`adbox memory --write`) | done |
+| Cedar policies | later |
 
 The full plan and its phases are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -155,6 +159,34 @@ $ adbox env rollback                 # meanwhile, the previous deploy
 `[delivery.envs.<name>]` in `config.toml` says how to start the app (`start`, `ready`, `setup`).
 `tests/e2e/stage4-delivery.sh` runs it end to end on a real node app.
 
+## The exit criterion of phase 5
+
+*A third-party module installs and updates without rebuilding the platform.*
+
+```
+$ cargo build --release --target wasm32-unknown-unknown          # in the module's own repo
+$ adbox module-publish --wasm todo.wasm --index ./registry          # publisher signs the entry
+# a human: [registry] url = "...", trusted = ["<publisher key>"] in .adbox/config.toml
+$ adbox module-add --id todo-tracker                                # exit 3: a human reviews and signs
+$ adbox module-update                                               # newer signed version, same adbox binary
+```
+
+A module is a WebAssembly binary speaking ABI `adbox-wasm-1` (see `crates/adbox-wasm/src/lib.rs`):
+it exports `adbox_alloc` and `adbox_call`, answers `manifest`, `detect`, `plan_fix`, `prevent` with
+JSON, and reads project files only through the host. `examples/wasm-todo` is a complete module.
+
+## Code Health and Project Memory
+
+`code-health` reads source files as text: complexity and length per function, duplicated blocks,
+empty `catch` / `except: pass`, imports that break a `[[code-health.forbid]]` rule, and TODO / FIXME
+markers as a debt register. It reports in shadow mode except architecture rules; `new_only = true`
+limits it to files changed since `[project] base`, so old code does not block new work.
+
+`project-memory` keeps `.adbox/memory/conventions.md`, the ADRs in `docs/adr/` and the lessons in
+`.adbox/memory/lessons.toml` in one block of AGENTS.md / CLAUDE.md. `adbox memory-learn --id <finding>
+--pattern <regex> --test "<cmd>"` drafts a lesson from a finding; a human signs it; from then on the
+pattern in code or a failing test blocks the gate.
+
 ## Codex and OpenCode
 
 `adbox agent-install --agent codex` writes `.codex/hooks.json` (Codex reads the Claude Code hook format)
@@ -229,6 +261,7 @@ runs the fix loop in a branch and switches modules. It never approves: `approve`
 | `adbox-store` | findings state and the hash-chained journal |
 | `adbox-policy` | modes, risk classes, waivers |
 | `adbox-runner` | pinned external tools, scrubbed environment, the jail hook, hardened git |
+| `adbox-wasm` | WASM host for third-party modules (ABI `adbox-wasm-1`) |
 | `adbox-sandbox` | Landlock, seccomp with the connect supervisor, egress proxy, secret broker, probes, kill switch |
 | `adbox-modules` | supply-chain, secrets, verification, task-contract, access, agent-guard, sast, ai-security, SARIF import, package check |
 | `adbox-engine` | gate, approvals, fix loop, hooks, command registry |
@@ -246,6 +279,7 @@ bash tests/e2e/modules.sh           # every module alone, then switched on and o
 bash tests/e2e/stage2-verification.sh   # phase 2: exit criterion, contracts, coverage, mutation, RoleGraph
 bash tests/e2e/stage3-protection.sh     # phase 3: the attack through issue text, kill switch, probes, SAST, ShieldTrail
 bash tests/e2e/agents.sh                # Claude Code, Codex and OpenCode adapters
+bash tests/e2e/stage5-ecosystem.sh      # phase 5: WASM module install/update without a rebuild, code health, memory
 bash tests/e2e/stage4-delivery.sh       # phase 4: runtime error in a test environment → PR with trace and causing commit
 ```
 

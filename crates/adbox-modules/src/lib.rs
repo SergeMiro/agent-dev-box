@@ -3,11 +3,13 @@
 pub mod access;
 pub mod agent_guard;
 pub mod ai_security;
+pub mod code_health;
 pub mod deep;
 pub mod install;
 pub mod otlp;
 pub mod pkgcheck;
 pub mod project;
+pub mod project_memory;
 pub mod runtime;
 pub mod sarif;
 pub mod sast;
@@ -30,6 +32,8 @@ pub fn builtin() -> Vec<Box<dyn Module>> {
         Box::new(sast::Sast),
         Box::new(ai_security::AiSecurity),
         Box::new(runtime::Runtime),
+        Box::new(code_health::CodeHealth),
+        Box::new(project_memory::ProjectMemory),
     ]
 }
 

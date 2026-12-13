@@ -28,7 +28,7 @@ criterion of the previous one holds. Each criterion has an end-to-end test.
 | 2. Verification | full Verification, RoleGraph adapter, Task Contract | a fix without a passing check never closes a finding, whatever the agent does | **done**, `tests/e2e/stage2-verification.sh` |
 | 3. Protection | sandbox, egress proxy, secret broker, SAST, ShieldTrail adapter, red team | a reproduced attack through issue text does not exfiltrate secrets | **done**, `tests/e2e/stage3-protection.sh` |
 | 4. Delivery | test environments, rollback, OTLP intake, incident as finding | an error in a test environment becomes a PR with the trace and the causing commit | **done**, `tests/e2e/stage4-delivery.sh` |
-| 5. Ecosystem | Code Health, Project Memory, WASM host, module registry | a third-party module installs and updates without rebuilding the platform | |
+| 5. Ecosystem | Code Health, Project Memory, WASM host, module registry | a third-party module installs and updates without rebuilding the platform | **done**, `tests/e2e/stage5-ecosystem.sh` |
 
 ## MVP acceptance criteria
 
@@ -115,6 +115,32 @@ and an unrelated feature. `tests/e2e/stage4-delivery.sh`:
 Not done in phase 4, although the Delivery and Runtime rows name them: CI health, migration safety,
 rollout strategies (canary, blue-green), infra drift, SLOs, performance and cost; OTLP protobuf.
 
+## Phase 5 exit criterion
+
+`tests/e2e/stage5-ecosystem.sh` builds `examples/wasm-todo` outside the workspace (wasm32, versions
+1.0.0 and 1.1.0) and records the sha256 of the adbox binary first.
+
+| Step | Section |
+|---|---|
+| `adbox module-publish` signs the registry entry with a publisher key (ed25519) | 5.1 |
+| `module-add` refuses a publisher the project does not trust; the human adds the key to `[registry] trusted` | 5.2 |
+| the install (binary, manifest, `modules.lock`, enable) is a protected change: the gate exits 3 until a human signs | 5.2 |
+| the module runs in the WASM host and its findings count like any other; reads of `.adbox/approvals.lock`, `.env`, `../../etc/passwd`, `.git/config` are refused by the host | 5.3 |
+| `module-update` installs 1.1.0 from the registry; its new rule blocks the gate at once; the adbox binary is byte-identical | 5.4 |
+| a swapped module binary is not loaded and the gate hands over to a human; a bad signature and a changed binary in the registry are refused | 5.5 |
+| `module-remove` is signed by a human; the module's old findings stop counting | 5.6 |
+| Code Health: complexity, empty catch, duplication, architecture rule (blocks), debt register; `new_only` ratchet | 5.7 |
+| Project Memory: a lesson drafted from a closed finding (pattern and regression test), signed by a human, written into AGENTS.md, and the same mistake in new code blocks the gate | 5.8 |
+
+The WASM host's own limits are unit-tested with hand-written modules (`crates/adbox-wasm/src/tests.rs`):
+fuel, memory cap, imports, path escapes through `..` and symlinks, rule spoofing, fix steps outside the
+manifest's tools.
+
+Not done in phase 5: dead-code detection (Code Health is text-based, no call graph), Code Health for
+languages beyond the brace and indentation heuristics, a hosted public registry (a registry is a
+directory or a static URL), module-to-module `requires` resolution, network or tool access for WASM
+modules (deliberately absent in ABI 1).
+
 Codex and OpenCode adapters: done after phase 4, `tests/e2e/agents.sh`. Not live-tested on the build
 server: its Codex login had expired and its OpenCode (1.16) could not reach a model; both are
 exercised through their installed hook commands and the plugin loaded in node.
@@ -132,4 +158,4 @@ Not in the MVP: reachability, licenses, containers, SAST/DAST, mutation testing,
 * First user: one developer on their own machine. State is a JSON store plus an append-only
   JSONL journal; SQLite comes when concurrent writers appear.
 * Policies are TOML evaluated in Rust; Cedar replaces the evaluator when attribute-based rules are needed.
-* Modules are built-in crates; the WASM host waits until the contract survives three or four modules unchanged.
+* Built-in modules are crates. Third-party modules are WASM (`adbox-wasm`, ABI `adbox-wasm-1`), added in phase 5 once the contract had survived eleven built-in modules unchanged.

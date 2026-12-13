@@ -115,5 +115,162 @@ check "gone from the module list" '[.modules[] | select(.manifest.id == "todo-tr
 agent gate --root "$P";                                             expect "its findings no longer count" 0
 assert "adbox binary still unchanged" '[ "$(sha256sum $BIN | cut -d" " -f1)" = "$BIN_SHA" ]'
 
+
+# ---------------------------------------------------------------- built-in modules of phase 5
+C=$WORK/health
+mkdir -p "$C/src/ui" "$C/src/db" "$C/src/api" "$C/test" "$C/docs/adr"
+cat > "$C/package.json" <<'J'
+{ "name": "health", "version": "1.0.0", "private": true, "scripts": { "test": "node --test" } }
+J
+cat > "$C/src/db/conn.js" <<'J'
+module.exports = { query: (q) => [q] };
+J
+cat > "$C/src/api/orders.js" <<'J'
+const db = require('../db/conn');
+function orders(user) { return db.query('orders:' + user); }
+module.exports = { orders };
+J
+cat > "$C/src/ui/page.js" <<'J'
+import db from '../db/conn';
+// TODO: paginate
+export function render(rows) { return rows.map(String).join(','); }
+J
+cat > "$C/src/price.js" <<'J'
+function price(item, user, day) {
+  let p = item.base;
+  if (user.vip && day === 6) p *= 0.8;
+  else if (user.vip) p *= 0.9;
+  if (item.sale || user.staff) p *= 0.95;
+  for (const c of item.coupons || []) { if (c.valid && c.minimum <= p) p -= c.amount; }
+  while (p < 0) { p += 1; }
+  switch (item.kind) { case 'a': p += 1; break; case 'b': p += 2; break; case 'c': p += 3; break; }
+  return user.country === 'FR' ? p * 1.2 : user.country === 'DE' ? p * 1.19 : p;
+}
+function load(path) {
+  try { return require(path); } catch (e) {}
+}
+module.exports = { price, load };
+J
+for f in a b; do cat > "$C/src/report_$f.js" <<'J'
+function report(rows) {
+  const out = [];
+  for (const r of rows) {
+    const total = r.qty * r.price;
+    const tax = Math.round(total * 0.2);
+    const line = `${r.name};${r.qty};${total};${tax}`;
+    out.push(line);
+    console.log('line', line);
+  }
+  return out.join('\n');
+}
+module.exports = { report };
+J
+done
+cat > "$C/test/price.test.js" <<'J'
+const test = require('node:test'); const assert = require('node:assert');
+const { price } = require('../src/price');
+test('vip saturday', () => assert.strictEqual(price({ base: 100, kind: 'x' }, { vip: true }, 6), 80));
+J
+cat > "$C/docs/adr/0001-layers.md" <<'J'
+# 1. UI goes through the API layer
+
+## Status
+
+Accepted
+J
+cat > "$C/docs/adr/0002-cache.md" <<'J'
+# 2. Cache prices
+
+Maybe later.
+J
+printf '# Agent notes\nRun npm test before you finish.\n' > "$C/AGENTS.md"
+git_repo "$C"
+human init --root "$C" >/dev/null
+cat >> "$C/.adbox/config.toml" <<'T'
+
+[code-health]
+max_complexity = 10
+duplicate_lines = 6
+
+[[code-health.forbid]]
+from = "src/ui/**"
+to = "src/db/**"
+reason = "ADR 1: UI goes through src/api"
+T
+human approve --protected --root "$C" >/dev/null
+
+section "5.7 code health"
+agent module --enable code-health --enable project-memory --root "$C";  expect "enabling is a protected change" 3
+human approve --protected --root "$C" >/dev/null
+agent scan --module code-health --root "$C";                       expect "scan" 0
+agent findings --module code-health --root "$C"
+check "complexity of price() over 10" '.findings | any(.rule == "complexity" and .data.function == "price" and .location.path == "src/price.js")'
+check "the empty catch in load()" '.findings | any(.rule == "swallowed-error" and .location.path == "src/price.js" and .location.line == 12)'
+check "report_a and report_b duplicate each other" '.findings | any(.rule == "duplication" and (.data.places | length) == 2)'
+check "the UI imports the DB: architecture, high" '.findings | any(.rule == "architecture" and .severity == "high" and .location.path == "src/ui/page.js" and .location.line == 1)'
+check "the API layer may import the DB: no finding there" '[.findings[] | select(.rule == "architecture" and .location.path == "src/api/orders.js")] | length == 0'
+check "TODO in the debt register (info)" '.findings | any(.rule == "debt" and .severity == "info" and (.title | test("paginate")))'
+agent gate --root "$C";                                            expect "only the architecture rule blocks" 1
+check "one blocking finding, the import" '(.blocking | length) == 1 and .blocking[0].rule == "architecture"'
+ARCH=$(printf '%s' "$out" | jq -r '.blocking[0].id')
+sed -i "s|import db from '../db/conn';|import { orders } from '../api/orders';|" "$C/src/ui/page.js"
+git -C "$C" commit -qam "ui: go through the api"
+agent verify --id "$ARCH" --root "$C";                             expect "verify closes it after the fix" 0
+agent gate --root "$C";                                            expect "gate passes (the rest is shadow)" 0
+# ratchet: only files changed since the base count
+sed -i "s|^max_complexity = 10|max_complexity = 10\nnew_only = true|" "$C/.adbox/config.toml"
+sed -i "s|^\[project\]|[project]\nbase = \"$(git -C "$C" rev-parse HEAD)\"|" "$C/.adbox/config.toml"
+human approve --protected --root "$C" >/dev/null
+cp "$C/src/report_a.js" "$C/src/report_c.js"
+agent scan --module code-health --root "$C";                       expect "scan with new_only" 0
+check "old code is out of scope now" '.scan["code-health"].merge.not_seen | length > 0'
+agent findings --module code-health --root "$C"
+check "the new copy is caught" '.findings | any(.rule == "duplication" and (.data.places | any(test("report_c"))))'
+rm "$C/src/report_c.js"
+
+section "5.8 project memory: lessons from closed findings"
+agent findings --module code-health --all --root "$C"
+SW=$(printf '%s' "$out" | jq -r '[.findings[] | select(.rule == "swallowed-error")][0].id')
+agent memory-learn --id "$SW" --root "$C";                          expect "a lesson needs a pattern or a test" 2
+agent memory-learn --id "$SW" --pattern 'catch\s*\([^)]*\)\s*\{\s*\}' --paths 'src/**' --message "never swallow errors: log or rethrow" --root "$C"
+expect "the agent may draft a lesson; a human signs it" 3
+check "drafted as L-1 from the finding" '.lesson.id == "L-1" and .lesson.from == "'"$SW"'"'
+agent gate --root "$C";                                            expect "unsigned lesson: the gate waits" 3
+human approve --protected --root "$C" >/dev/null
+agent memory-learn --id "$SW" --test "node --test" --message "VIP Saturday price stays 80" --root "$C" >/dev/null
+human approve --protected --root "$C" >/dev/null
+agent scan --module project-memory --root "$C";                     expect "scan" 0
+agent findings --module project-memory --root "$C"
+check "the old empty catch breaks lesson L-1 (high)" '.findings | any(.rule == "lesson-violated" and .severity == "high" and .location.path == "src/price.js")'
+check "AGENTS.md does not carry the memory yet" '.findings | any(.rule == "instructions-stale" and .location.path == "AGENTS.md")'
+check "ADR 2 has no status" '.findings | any(.rule == "adr-status" and .location.path == "docs/adr/0002-cache.md")'
+check "the passing regression test raises nothing" '[.findings[] | select(.rule == "lesson-test-failed")] | length == 0'
+agent memory --write --root "$C";                                   expect "write the memory block" 0
+assert "AGENTS.md keeps its text and gains the block" 'grep -q "Run npm test" $C/AGENTS.md && grep -q "adbox:memory" $C/AGENTS.md && grep -q "L-1" $C/AGENTS.md && grep -q "UI goes through the API layer (Accepted)" $C/AGENTS.md'
+STALE=$(printf '%s' "$(ADBOX_AGENT=1 $BIN findings --module project-memory --root $C)" | jq -r '.findings[] | select(.rule == "instructions-stale") | .id')
+agent verify --id "$STALE" --root "$C";                            expect "verify closes the stale-instructions finding" 0
+sed -i 's|  try { return require(path); } catch (e) {}|  try { return require(path); } catch (e) { console.error(e); throw e; }|' "$C/src/price.js"
+sed -i 's|if (user.vip \&\& day === 6) p \*= 0.8;|if (user.vip \&\& day === 6) p *= 0.85;|' "$C/src/price.js"
+git -C "$C" commit -qam "price: fix catch, tweak vip"
+agent scan --module project-memory --root "$C" >/dev/null
+agent findings --module project-memory --root "$C"
+check "the broken price is caught by lesson L-2's test" '.findings | any(.rule == "lesson-test-failed" and (.message | test("VIP Saturday")))'
+agent gate --root "$C";                                            expect "a broken lesson blocks" 1
+sed -i 's|p \*= 0.85;|p *= 0.8;|' "$C/src/price.js"; git -C "$C" commit -qam "price: restore"
+agent verify --all --root "$C" >/dev/null
+agent gate --root "$C";                                            expect "lessons hold again: gate passes" 0
+printf 'function f() { try { g(); } catch (err) {} }\n' > "$C/src/new.js"
+agent scan --module project-memory --root "$C" >/dev/null
+agent gate --root "$C";                                            expect "the mistake returns in new code: blocked by the lesson" 1
+check "named as lesson L-1" '.blocking | any(.rule == "lesson-violated" and (.title | test("L-1")))'
+printf '# conventions\n- money in integer cents\n' > "$C/.adbox/memory/conventions.md"
+human approve --protected --root "$C" >/dev/null
+agent scan --module project-memory --root "$C" >/dev/null
+agent findings --module project-memory --root "$C"
+check "a new convention makes AGENTS.md stale again" '.findings | any(.rule == "instructions-stale")'
+agent memory --write --root "$C"
+check "written to AGENTS.md" '.written == ["AGENTS.md"]'
+assert "the convention is in AGENTS.md" 'grep -q "integer cents" $C/AGENTS.md'
+
 printf '\n== stage 5 (ecosystem): %d passed, %d failed ==\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]

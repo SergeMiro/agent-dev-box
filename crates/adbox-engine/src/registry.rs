@@ -309,6 +309,30 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         c("modules", "Module manifests: capabilities, permissions, rules", Low, true, false, vec![], h_modules),
         c(
+            "memory",
+            "Project memory (conventions, ADRs, lessons) as the block agents read; --write updates AGENTS.md / CLAUDE.md",
+            Low,
+            true,
+            false,
+            vec![a("write", Bool, false, "write the block into the instruction files")],
+            h_memory,
+        ),
+        c(
+            "memory_learn",
+            "Draft a lesson from a finding: a pattern that must not return and/or a test that must pass (a human signs it)",
+            Medium,
+            true,
+            false,
+            vec![
+                a("id", Str, true, "finding the lesson comes from"),
+                a("pattern", Str, false, "regex that must not appear again"),
+                a("paths", List, false, "globs the pattern applies to (repeatable)"),
+                a("test", Str, false, "regression test command that must pass (split on spaces)"),
+                a("message", Str, false, "the lesson in one sentence (default: the finding's title)"),
+            ],
+            h_memory_learn,
+        ),
+        c(
             "module_search",
             "List the modules of a registry, with publisher trust and installed versions",
             Low,
@@ -943,6 +967,65 @@ fn h_modules(c: &Call) -> Result<Outcome> {
         })
         .collect();
     Ok(Outcome::ok(json!({"modules": ms, "errors": e.module_errors})))
+}
+
+fn h_memory(c: &Call) -> Result<Outcome> {
+    use adbox_modules::project_memory as pm;
+    let e = engine(c)?;
+    let cfg = e.config.section(pm::MODULE);
+    if c.args.get("write").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let changed = pm::write(&e.root, &e.dir, &cfg)?;
+        e.audit("memory.written", json!({"files": changed}));
+        return Ok(Outcome::ok(json!({"written": changed, "files": pm::targets(&e.root, &cfg)})));
+    }
+    Ok(Outcome::ok(json!({"block": pm::render(&e.root, &e.dir)?, "files": pm::targets(&e.root, &cfg),
+        "lessons": pm::load_lessons(&e.dir)?.lessons, "adrs": pm::adrs(&e.root)})))
+}
+
+fn h_memory_learn(c: &Call) -> Result<Outcome> {
+    use adbox_modules::project_memory as pm;
+    let e = engine(c)?;
+    let id = s(c, "id").unwrap();
+    let f = e.store.get(id)?.with_context(|| format!("no finding {id}"))?;
+    let pattern = s(c, "pattern").unwrap_or("").to_string();
+    if !pattern.is_empty() {
+        regex::Regex::new(&pattern).context("--pattern is not a valid regex")?;
+    }
+    let test: Vec<String> = s(c, "test").map(|t| t.split_whitespace().map(String::from).collect()).unwrap_or_default();
+    if pattern.is_empty() && test.is_empty() {
+        bail!("a lesson needs --pattern (what must not come back) and/or --test (what must pass)");
+    }
+    let paths: Vec<String> = c
+        .args
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let mut l = pm::load_lessons(&e.dir)?;
+    let n = l.lessons.len() + 1;
+    let lesson = pm::Lesson {
+        id: format!("L-{n}"),
+        message: s(c, "message").map(str::to_string).unwrap_or_else(|| f.title.clone()),
+        from: f.id.clone(),
+        rule: format!("{}/{}", f.module, f.rule),
+        pattern,
+        paths,
+        test,
+    };
+    l.lessons.push(lesson.clone());
+    std::fs::create_dir_all(e.dir.join("memory"))?;
+    std::fs::write(
+        pm::lessons_path(&e.dir),
+        format!(
+            "# Lessons the project learned. Protected: a human signs every change.\n{}",
+            toml::to_string_pretty(&l)?
+        ),
+    )?;
+    e.audit("memory.lesson_drafted", json!({"lesson": lesson.id, "from": f.id}));
+    Ok(Outcome::with(
+        json!({"lesson": lesson, "next": "a human reviews .adbox/memory/lessons.toml and runs `adbox approve --protected`; then `adbox memory --write`"}),
+        exit::HUMAN,
+    ))
 }
 
 fn h_module_search(c: &Call) -> Result<Outcome> {
