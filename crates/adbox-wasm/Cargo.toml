@@ -1,0 +1,19 @@
+[package]
+name = "adbox-wasm"
+description = "WASM host for third-party Agent Dev Box modules: capability-scoped, fuel- and memory-limited"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+adbox-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+wasmi = "2.0.6"
+
+[dev-dependencies]
+tempfile.workspace = true
+wat = "1.264.0"

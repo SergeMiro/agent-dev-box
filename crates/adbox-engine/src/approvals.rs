@@ -1,6 +1,7 @@
 //! Approvals out of the agent's reach.
 //!
-//! * Protected files (`config.toml`, `policy.toml`, `waivers.toml`, `tools.lock`, `approvers.toml`)
+//! * Protected files (`config.toml`, `policy.toml`, `waivers.toml`, `tools.lock`, `approvers.toml`,
+//!   task contracts, installed modules, project memory)
 //!   are hashed into `.adbox/approvals.lock` and the list is signed with an ed25519 key that lives
 //!   outside the repository (`~/.config/adbox/approver.key`). CI re-computes the hashes.
 //! * Requests for risky actions wait in state until a human signs them.
@@ -180,25 +181,40 @@ fn sig_ok(pubhex: &str, msg: &str, sighex: &str) -> bool {
     k.verify(msg.as_bytes(), &Signature::from_bytes(&sb)).is_ok()
 }
 
-/// Protected files: the fixed list plus every task contract (`tasks/*.toml`), including contracts the
-/// last signature covered that are gone now (deleting an approved contract is a change too).
+/// Protected files: the fixed list, every task contract (`tasks/*.toml`), the installed third-party
+/// modules (`modules.lock`, everything under `modules/`) and the project memory (`memory/`), including
+/// files the last signature covered that are gone now (deleting an approved file is a change too).
 pub fn protected_files(dir: &Path, signed: Option<&BTreeMap<String, String>>) -> Vec<String> {
-    let mut out: Vec<String> = PROTECTED.iter().map(|s| s.to_string()).collect();
-    let mut tasks: Vec<String> = std::fs::read_dir(dir.join("tasks"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().map(str::to_string))
-        .filter(|n| n.ends_with(".toml"))
-        .map(|n| format!("tasks/{n}"))
-        .collect();
-    for k in signed.into_iter().flat_map(|m| m.keys()) {
-        if k.starts_with("tasks/") && !tasks.contains(k) {
-            tasks.push(k.clone());
+    fn walk(base: &Path, rel: &str, depth: usize, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(base.join(rel)).into_iter().flatten().flatten() {
+            let Some(n) = e.file_name().to_str().map(str::to_string) else { continue };
+            let r = format!("{rel}/{n}");
+            match e.file_type() {
+                Ok(t) if t.is_dir() && depth > 0 => walk(base, &r, depth - 1, out),
+                Ok(t) if t.is_file() => out.push(r),
+                _ => {}
+            }
         }
     }
-    tasks.sort();
-    out.extend(tasks);
+    let mut out: Vec<String> = PROTECTED.iter().map(|s| s.to_string()).collect();
+    let mut dynamic: Vec<String> = vec![];
+    walk(dir, "tasks", 0, &mut dynamic);
+    dynamic.retain(|n| n.ends_with(".toml"));
+    walk(dir, "modules", 2, &mut dynamic);
+    walk(dir, "memory", 2, &mut dynamic);
+    if dir.join("modules.lock").exists() {
+        dynamic.push("modules.lock".into());
+    }
+    let is_dynamic = |k: &str| {
+        k.starts_with("tasks/") || k.starts_with("modules/") || k.starts_with("memory/") || k == "modules.lock"
+    };
+    for k in signed.into_iter().flat_map(|m| m.keys()) {
+        if is_dynamic(k) && !dynamic.contains(k) {
+            dynamic.push(k.clone());
+        }
+    }
+    dynamic.sort();
+    out.extend(dynamic);
     out
 }
 

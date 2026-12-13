@@ -309,6 +309,55 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         c("modules", "Module manifests: capabilities, permissions, rules", Low, true, false, vec![], h_modules),
         c(
+            "module_search",
+            "List the modules of a registry, with publisher trust and installed versions",
+            Low,
+            true,
+            false,
+            vec![a("registry", Str, false, "registry directory or URL (default [registry] url)")],
+            h_module_search,
+        ),
+        c(
+            "module_add",
+            "Install a third-party WASM module from a registry (a protected change: a human signs it)",
+            Medium,
+            true,
+            false,
+            vec![
+                a("id", Str, true, "module id"),
+                a("version", Str, false, "exact version (default newest)"),
+                a("registry", Str, false, "registry directory or URL"),
+            ],
+            h_module_add,
+        ),
+        c(
+            "module_update",
+            "Update installed third-party modules to the newest signed version (a human signs it)",
+            Medium,
+            true,
+            false,
+            vec![a("id", Str, false, "only this module"), a("registry", Str, false, "registry directory or URL")],
+            h_module_update,
+        ),
+        c(
+            "module_remove",
+            "Remove an installed third-party module (a human signs it)",
+            Medium,
+            true,
+            false,
+            vec![a("id", Str, true, "module id")],
+            h_module_remove,
+        ),
+        c(
+            "module_publish",
+            "Publisher side: add a module binary to a registry directory and sign its entry",
+            Low,
+            true,
+            false,
+            vec![a("wasm", Str, true, "module .wasm file"), a("index", Str, true, "registry directory")],
+            h_module_publish,
+        ),
+        c(
             "module",
             "Enable or disable modules in .adbox/config.toml (a protected change: a human signs it)",
             Medium,
@@ -885,10 +934,43 @@ fn h_modules(c: &Call) -> Result<Outcome> {
         .iter()
         .map(|m| {
             let man = m.manifest();
-            json!({"enabled": e.config.modules.enabled.contains(&man.id), "manifest": man})
+            let kind = if crate::extmod::load_lock(&e.dir).modules.iter().any(|l| l.id == man.id) {
+                "wasm"
+            } else {
+                "builtin"
+            };
+            json!({"enabled": e.config.modules.enabled.contains(&man.id), "kind": kind, "manifest": man})
         })
         .collect();
-    Ok(Outcome::ok(json!({"modules": ms})))
+    Ok(Outcome::ok(json!({"modules": ms, "errors": e.module_errors})))
+}
+
+fn h_module_search(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    Ok(Outcome::ok(crate::extmod::search(&e, s(c, "registry"))?))
+}
+
+fn h_module_add(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let r = crate::extmod::add(&e, s(c, "id").unwrap(), s(c, "version"), s(c, "registry"))?;
+    Ok(Outcome::with(r, exit::HUMAN))
+}
+
+fn h_module_update(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    let r = crate::extmod::update(&e, s(c, "id"), s(c, "registry"))?;
+    let code = if r["updated"].as_array().is_some_and(|a| !a.is_empty()) { exit::HUMAN } else { exit::CLEAN };
+    Ok(Outcome::with(r, code))
+}
+
+fn h_module_remove(c: &Call) -> Result<Outcome> {
+    let e = engine(c)?;
+    Ok(Outcome::with(crate::extmod::remove(&e, s(c, "id").unwrap())?, exit::HUMAN))
+}
+
+fn h_module_publish(c: &Call) -> Result<Outcome> {
+    let r = crate::extmod::publish(Path::new(s(c, "wasm").unwrap()), Path::new(s(c, "index").unwrap()))?;
+    Ok(Outcome::ok(r))
 }
 
 fn task_id_ok(id: &str) -> Result<()> {

@@ -13,6 +13,7 @@ adbox-policy.workspace = true
 adbox-runner.workspace = true
 adbox-modules.workspace = true
 adbox-sandbox.workspace = true
+adbox-wasm.workspace = true
 ureq.workspace = true
 anyhow.workspace = true
 serde.workspace = true

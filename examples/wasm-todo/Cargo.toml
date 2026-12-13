@@ -1,0 +1,23 @@
+[package]
+name = "adbox-todo-module"
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Example third-party Agent Dev Box module (ABI adbox-wasm-1): debt markers as findings"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# version 1.1.0: also reports FIXME(security) markers, as high
+v2 = []
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

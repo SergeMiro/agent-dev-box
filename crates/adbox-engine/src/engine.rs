@@ -74,7 +74,10 @@ pub struct Engine {
     pub waivers: Waivers,
     pub store: Store,
     pub runner: Runner,
+    /// Built-in modules, then the third-party ones installed from a registry (`.adbox/modules/`).
     pub modules: Vec<Box<dyn Module>>,
+    /// Installed modules that could not be loaded (changed binary, bad manifest).
+    pub module_errors: Vec<String>,
     pub project: ProjectModel,
     /// Project test run, at most once per engine (see ledger).
     pub tests_cache: std::sync::OnceLock<Option<crate::ledger::TestsResult>>,
@@ -97,6 +100,10 @@ impl Engine {
         let store = Store::open_at(&state_dir(&root, &dir, &config))?;
         let runner = Runner::new(ToolsLock::load(&dir.join("tools.lock"))?, config.runner.require_pins);
         let project = project::detect(&root);
+        let mut modules = adbox_modules::builtin();
+        let builtin: Vec<String> = modules.iter().map(|m| m.manifest().id).collect();
+        let (installed, module_errors) = crate::extmod::load_installed(&dir, &builtin, &config.section("wasm"));
+        modules.extend(installed);
         Ok(Self {
             root,
             dir,
@@ -105,7 +112,8 @@ impl Engine {
             waivers,
             store,
             runner,
-            modules: adbox_modules::builtin(),
+            modules,
+            module_errors,
             project,
             tests_cache: Default::default(),
         })
@@ -127,7 +135,11 @@ impl Engine {
     /// Findings of a disabled built-in module do not count anywhere (gate, next, hooks).
     /// Imported SARIF findings (`import/<tool>`) are not owned by a built-in module and always count.
     pub fn counts(&self, f: &adbox_core::Finding) -> bool {
-        !self.is_builtin(&f.module) || self.is_enabled(&f.module)
+        if self.is_builtin(&f.module) {
+            return self.is_enabled(&f.module);
+        }
+        // a removed third-party module is like a disabled one
+        !crate::extmod::load_lock(&self.dir).removed.contains(&f.module)
     }
 
     /// Why a module cannot act on a finding, for error messages.

@@ -141,14 +141,17 @@ pub fn gate(e: &Engine) -> Result<GateReport> {
             exhausted: false,
         });
     }
+    for err in &e.module_errors {
+        r.notes.push(format!("installed module not loaded: {err}"));
+    }
     if !r.proof.journal_ok {
         r.notes.push("the journal's hash chain is broken (`adbox audit --verify`): a human has to look".into());
     }
     r.pending_approvals = approvals::pending(e)?.into_iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
 
     let all_exhausted = !r.blocking.is_empty() && r.blocking.iter().all(|i| i.exhausted);
-    if !r.proof.journal_ok {
-        // a rewritten journal makes every other answer untrustworthy: that is for a human
+    if !r.proof.journal_ok || !e.module_errors.is_empty() {
+        // a rewritten journal or a swapped module binary makes every other answer untrustworthy
         r.verdict = "human";
         r.exit_code = exit::HUMAN;
     } else if !r.blocking.is_empty() && !all_exhausted {
@@ -159,6 +162,7 @@ pub fn gate(e: &Engine) -> Result<GateReport> {
         || !r.ask.is_empty()
         || !r.pending_approvals.is_empty()
         || !r.protected.approved
+        || !e.module_errors.is_empty()
     {
         r.verdict = "human";
         r.exit_code = exit::HUMAN;
